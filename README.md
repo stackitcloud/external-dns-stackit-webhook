@@ -19,8 +19,10 @@ of your STACKIT domains within your Kubernetes cluster using
 [ExternalDNS](https://github.com/kubernetes-sigs/external-dns).
 
 For utilizing ExternalDNS with STACKIT, it is mandatory to establish a STACKIT project, a service account
-within the project, generate a service account key, authorize the service account with DNS Admin role,
-and finally establish a STACKIT zone.
+within the project, authorize the service account with DNS Admin role, and finally establish a STACKIT zone.
+The webhook authenticates as that service account either with
+[workload identity federation](#workload-identity-federation-recommended) (recommended, no long-lived secret)
+or with a service account key.
 
 ## Kubernetes Deployment
 
@@ -222,16 +224,86 @@ spec:
 EOF
 ```
 
+### Workload Identity Federation (recommended)
+
+With workload identity federation the webhook exchanges a short-lived, automatically rotated Kubernetes
+service account token for a STACKIT access token. No service account key has to be created, stored or
+rotated, and the credential cannot be used outside the cluster once it expires.
+
+1. In the STACKIT portal, create a workload identity federation (identity provider) for the STACKIT
+   service account that has the DNS Admin role. Use your cluster's service account issuer URL as the
+   issuer, `sts.accounts.stackit.cloud` as the audience, and restrict the subject to exactly the
+   Kubernetes service account of ExternalDNS, e.g. `system:serviceaccount:default:external-dns`.
+   See the [STACKIT documentation](https://docs.stackit.cloud/products/runtime/kubernetes-engine/how-tos/workload-identity/).
+2. Do **not** create the `external-dns-stackit-webhook` Secret from the example above.
+3. Change the example Deployment as follows: remove the `stackit-sa-key` volume, the `AUTH_KEY_PATH`
+   variable and its volume mount, and add a projected service account token instead:
+
+```yaml
+    spec:
+      serviceAccountName: external-dns
+      volumes:
+        - name: stackit-federated-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: sts.accounts.stackit.cloud # must match the audience in the STACKIT federation
+                  expirationSeconds: 600                # keep the token short-lived
+                  path: token
+      containers:
+        - name: webhook
+          # ...securityContext, probes etc. as in the example above
+          env:
+            - name: AUTH_WORKLOAD_IDENTITY
+              value: "true"
+            - name: AUTH_SERVICE_ACCOUNT_EMAIL
+              value: my-service-account@sa.stackit.cloud # the STACKIT service account
+          volumeMounts:
+            - name: stackit-federated-token
+              mountPath: /var/run/secrets/stackit.cloud/serviceaccount
+              readOnly: true
+```
+
+Alternatively, on clusters running the
+[STACKIT pod identity webhook](https://github.com/stackitcloud/stackit-pod-identity-webhook) (e.g. SKE), annotate
+the Kubernetes service account instead of adding the volume yourself. The projected token and the required
+`STACKIT_*` environment variables are then injected, and only `AUTH_WORKLOAD_IDENTITY=true` is needed:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: external-dns
+  namespace: default
+  annotations:
+    workload-identity.stackit.cloud/service-account-email: my-service-account@sa.stackit.cloud
+```
+
+Kubernetes service account tokens are projected only into pods of that service account, so keep
+`automountServiceAccountToken` and RBAC of the `external-dns` service account as narrow as shown above.
+The token file is re-read on every refresh, so rotation by the kubelet needs no restart.
+
 ## Configuration
 
 The configuration of the STACKIT webhook can be accomplished through command line arguments and environment variables.
 Below are the options that are available.
 
 - `--project-id`/`PROJECT_ID` (required): Specifies the project id of the STACKIT project.
-- `--auth-key-path`/`AUTH_KEY_PATH` (required): Defines the file path of the service account key for the STACKIT API.
+- Exactly one authentication method is required: `--auth-workload-identity`, `--auth-key-path` or `--auth-token`.
+- `--auth-workload-identity`/`AUTH_WORKLOAD_IDENTITY` (recommended): Authenticate via
+  [workload identity federation](#workload-identity-federation-recommended) instead of a long-lived key.
+- `--auth-service-account-email`/`AUTH_SERVICE_ACCOUNT_EMAIL`: The STACKIT service account used with workload
+  identity federation. Falls back to `STACKIT_SERVICE_ACCOUNT_EMAIL`.
+- `--auth-federated-token-file`/`AUTH_FEDERATED_TOKEN_FILE` (optional): Path of the OIDC token used with workload
+  identity federation. Falls back to `STACKIT_FEDERATED_TOKEN_FILE`, then
+  `/var/run/secrets/stackit.cloud/serviceaccount/token`.
+- `--auth-key-path`/`AUTH_KEY_PATH`: Defines the file path of the service account key for the STACKIT API.
   Prefer using a Kubernetes Secret mounted as a file and set `AUTH_KEY_PATH` to the in-container path
   (e.g. `/var/run/secrets/stackit/sa.json`).
-- `--token-url`/`TOKEN_URL` (optional): Specifies alternative URL for authentication with service account key (default "https://service-account.api.stackit.cloud/token").
+- `--token-url`/`TOKEN_URL` (optional): Specifies an alternative token endpoint (default
+  "https://service-account.api.stackit.cloud/token" for the service account key and
+  "https://accounts.stackit.cloud/oauth/v2/token" for workload identity federation, which also honors
+  `STACKIT_IDP_TOKEN_ENDPOINT`). With workload identity federation it must be an https URL.
 - `--worker`/`WORKER`  (optional): Specifies the number of workers to employ for querying the API. Given that we
   need to iterate over all zones and records, it can be parallelized. However, it is important to avoid
   setting this number excessively high to prevent receiving 429 rate limiting from the API (default 10).
