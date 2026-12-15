@@ -4,8 +4,8 @@ kind: Service
 metadata:
   name: test-service-a
   annotations:
-    external-dns.alpha.kubernetes.io/hostname: "e2e-a.${ZONE_NAME}"
-    external-dns.alpha.kubernetes.io/target: "10.0.0.1"
+    external-dns.kubernetes.io/hostname: "e2e-a.${ZONE_NAME}"
+    external-dns.kubernetes.io/target: "10.0.0.1"
 spec:
   type: LoadBalancer
   ports:
@@ -17,8 +17,8 @@ kind: Service
 metadata:
   name: test-service-aaaa
   annotations:
-    external-dns.alpha.kubernetes.io/hostname: "e2e-aaaa.${ZONE_NAME}"
-    external-dns.alpha.kubernetes.io/target: "2001:db8::1"
+    external-dns.kubernetes.io/hostname: "e2e-aaaa.${ZONE_NAME}"
+    external-dns.kubernetes.io/target: "2001:db8::1"
 spec:
   type: LoadBalancer
   ports:
@@ -30,8 +30,8 @@ kind: Service
 metadata:
   name: test-service-cname
   annotations:
-    external-dns.alpha.kubernetes.io/hostname: "e2e-cname.${ZONE_NAME}"
-    external-dns.alpha.kubernetes.io/target: "e2e-a.${ZONE_NAME}"
+    external-dns.kubernetes.io/hostname: "e2e-cname.${ZONE_NAME}"
+    external-dns.kubernetes.io/target: "e2e-a.${ZONE_NAME}"
 spec:
   type: LoadBalancer
   ports:
@@ -43,8 +43,8 @@ kind: Service
 metadata:
   name: test-service-ignored
   annotations:
-    external-dns.alpha.kubernetes.io/hostname: "e2e-ignored.unmanaged-zone.invalid"
-    external-dns.alpha.kubernetes.io/target: "10.0.0.99"
+    external-dns.kubernetes.io/hostname: "e2e-ignored.unmanaged-zone.invalid"
+    external-dns.kubernetes.io/target: "10.0.0.99"
 spec:
   type: LoadBalancer
   ports:

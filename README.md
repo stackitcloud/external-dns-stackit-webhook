@@ -583,7 +583,7 @@ apiVersion: v1
 kind: Service
 metadata:
   annotations:
-    external-dns.alpha.kubernetes.io/hostname: example.runs.onstackit.cloud
+    external-dns.kubernetes.io/hostname: example.runs.onstackit.cloud
   name: traefik
   namespace: traefik
 spec:

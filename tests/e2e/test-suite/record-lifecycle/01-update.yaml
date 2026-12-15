@@ -4,8 +4,8 @@ kind: Service
 metadata:
   name: test-service-a
   annotations:
-    external-dns.alpha.kubernetes.io/hostname: "e2e-a.${ZONE_NAME}"
-    external-dns.alpha.kubernetes.io/target: "10.0.0.2"
+    external-dns.kubernetes.io/hostname: "e2e-a.${ZONE_NAME}"
+    external-dns.kubernetes.io/target: "10.0.0.2"
 spec:
   type: LoadBalancer
   ports:
