@@ -11,23 +11,27 @@ import (
 	metricscollector "github.com/stackitcloud/external-dns-stackit-webhook/pkg/metrics"
 )
 
+const unmatchedRoutePath = "unmatched"
+
 // registerAt registers the metrics endpoint.
 func registerAt(app *fiber.App, path string) {
 	app.Get(path, adaptor.HTTPHandler(promhttp.Handler()))
 }
 
+// NewMetricsMiddleware returns a Fiber middleware that records Prometheus HTTP metrics
+// using matched route patterns to avoid unbounded label cardinality.
 func NewMetricsMiddleware(collector metricscollector.HttpApiMetrics) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		started := time.Now()
 
-		// Continue with the chain of middleware and handlers
+		// Continue with the chain of middleware and handlers.
 		err := c.Next()
 		if err != nil {
 			return err
 		}
 
 		method := strings.Clone(c.Method())
-		path := strings.Clone(c.Path())
+		path := matchedRoutePath(c)
 		status := c.Response().StatusCode()
 
 		collector.CollectRequest(method, path, status)
@@ -38,6 +42,14 @@ func NewMetricsMiddleware(collector metricscollector.HttpApiMetrics) fiber.Handl
 
 		return nil
 	}
+}
+
+func matchedRoutePath(c *fiber.Ctx) string {
+	if route := c.Route(); route != nil && route.Path != "" {
+		return strings.Clone(route.Path)
+	}
+
+	return unmatchedRoutePath
 }
 
 func collectHttpStatusErrors(status int, collector metricscollector.HttpApiMetrics) {

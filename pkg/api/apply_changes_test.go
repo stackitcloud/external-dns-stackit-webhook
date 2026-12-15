@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -19,7 +20,7 @@ import (
 	mockprovider "github.com/stackitcloud/external-dns-stackit-webhook/pkg/api/mock"
 )
 
-func TestWebhook_ApplyChanges(t *testing.T) {
+func TestWebhook_ApplyChangesSuccess(t *testing.T) {
 	t.Parallel()
 
 	ctrl := gomock.NewController(t)
@@ -29,7 +30,7 @@ func TestWebhook_ApplyChanges(t *testing.T) {
 	body, err := json.Marshal(changes)
 	assert.NoError(t, err)
 
-	t.Run("Provider returns records successfully", func(t *testing.T) {
+	t.Run("Provider applies changes successfully", func(t *testing.T) {
 		t.Parallel()
 
 		mockLogger := zap.NewNop()
@@ -42,12 +43,12 @@ func TestWebhook_ApplyChanges(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/records", bytes.NewReader(body))
 		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 
-		resp, err := app.Test(req, -1)
-		assert.NoError(t, err)
+		resp, testErr := app.Test(req, -1)
+		assert.NoError(t, testErr)
 		assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 	})
 
-	t.Run("Invalid data send by client", func(t *testing.T) {
+	t.Run("Unknown JSON fields parse to empty plan", func(t *testing.T) {
 		t.Parallel()
 
 		mockLogger := zap.NewNop()
@@ -59,12 +60,23 @@ func TestWebhook_ApplyChanges(t *testing.T) {
 		reqBad := httptest.NewRequest(http.MethodPost, "/records", bytes.NewReader([]byte(`{"bad":"request"}`)))
 		reqBad.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 
-		respBad, err := app.Test(reqBad)
-		assert.NoError(t, err)
+		respBad, testErr := app.Test(reqBad)
+		assert.NoError(t, testErr)
 		assert.Equal(t, http.StatusNoContent, respBad.StatusCode)
 	})
+}
 
-	t.Run("Provider returns error", func(t *testing.T) {
+func TestWebhook_ApplyChangesErrors(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	t.Cleanup(ctrl.Finish)
+
+	changes := getValidPlanChanges()
+	body, err := json.Marshal(changes)
+	assert.NoError(t, err)
+
+	t.Run("Provider returns sanitized error", func(t *testing.T) {
 		t.Parallel()
 
 		mockLogger := zap.NewNop()
@@ -72,17 +84,22 @@ func TestWebhook_ApplyChanges(t *testing.T) {
 		mockMetricsCollector := getTestMockMetricsCollector(ctrl)
 
 		app := api.New(mockLogger, mockMetricsCollector, mockProvider)
-		mockProvider.EXPECT().ApplyChanges(gomock.Any(), changes).Return(fmt.Errorf("test error")).Times(1)
+		mockProvider.EXPECT().ApplyChanges(gomock.Any(), changes).Return(fmt.Errorf("upstream sensitive internal details")).Times(1)
 
 		reqFail := httptest.NewRequest(http.MethodPost, "/records", bytes.NewReader(body))
 		reqFail.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 
-		respFail, err := app.Test(reqFail)
-		assert.NoError(t, err)
+		respFail, testErr := app.Test(reqFail)
+		assert.NoError(t, testErr)
 		assert.Equal(t, http.StatusInternalServerError, respFail.StatusCode)
+
+		bodyBytes, readErr := io.ReadAll(respFail.Body)
+		assert.NoError(t, readErr)
+		assert.Equal(t, "failed to apply changes", string(bodyBytes))
+		assert.NotContains(t, string(bodyBytes), "sensitive")
 	})
 
-	t.Run("Client send invalid JSON", func(t *testing.T) {
+	t.Run("Client sends invalid JSON", func(t *testing.T) {
 		t.Parallel()
 
 		mockLogger := zap.NewNop()
@@ -94,9 +111,13 @@ func TestWebhook_ApplyChanges(t *testing.T) {
 		reqBad := httptest.NewRequest(http.MethodPost, "/records", bytes.NewReader([]byte(`{"wrong:"request"`)))
 		reqBad.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 
-		respBad, err := app.Test(reqBad)
-		assert.NoError(t, err)
+		respBad, testErr := app.Test(reqBad)
+		assert.NoError(t, testErr)
 		assert.Equal(t, http.StatusBadRequest, respBad.StatusCode)
+
+		bodyBytes, readErr := io.ReadAll(respBad.Body)
+		assert.NoError(t, readErr)
+		assert.Equal(t, "invalid request payload", string(bodyBytes))
 	})
 }
 
