@@ -10,11 +10,11 @@ metadata:
   name: external-dns
 rules:
   - apiGroups: [""]
-    resources: ["services","endpoints","pods","nodes"]
-    verbs: ["get","watch","list"]
-  - apiGroups: ["extensions","networking.k8s.io"]
+    resources: ["services", "endpoints", "pods", "nodes"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses"]
-    verbs: ["get","watch","list"]
+    verbs: ["get", "watch", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -45,6 +45,13 @@ spec:
         app: external-dns
     spec:
       serviceAccountName: external-dns
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       volumes:
         - name: stackit-sa-key
           secret:
@@ -54,7 +61,16 @@ spec:
                 path: sa.json
       containers:
         - name: external-dns
-          image: registry.k8s.io/external-dns/external-dns:v0.14.0
+          image: registry.k8s.io/external-dns/external-dns:v0.24.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            capabilities:
+              drop:
+                - ALL
           args:
             - --log-level=info
             - --interval=10s
@@ -63,18 +79,50 @@ spec:
             - --provider=webhook
             - --domain-filter=${ZONE_NAME}
             - --txt-prefix=txt-
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
         - name: webhook
           image: stackitcloud/external-dns-stackit-webhook:e2e
           imagePullPolicy: Never # Forces the use of our sideloaded local build
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            capabilities:
+              drop:
+                - ALL
           args:
             - --project-id=${PROJECT_ID}
+            - --domain-filter=${ZONE_NAME}
+            - --auth-key-path=/var/run/secrets/stackit/sa.json
             - --log-level=debug
           ports:
-            - name: http
-              containerPort: 8888
-          env:
-            - name: AUTH_KEY_PATH
-              value: /var/run/secrets/stackit/sa.json
+            - name: http-webhook
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http-webhook
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http-webhook
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
           volumeMounts:
             - name: stackit-sa-key
               mountPath: /var/run/secrets/stackit

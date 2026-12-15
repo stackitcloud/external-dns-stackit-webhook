@@ -10,3 +10,6 @@ delete:
   - apiVersion: v1
     kind: Service
     name: test-service-cname
+  - apiVersion: v1
+    kind: Service
+    name: test-service-ignored
