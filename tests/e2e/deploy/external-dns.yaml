@@ -12,6 +12,9 @@ rules:
   - apiGroups: [""]
     resources: ["services", "endpoints", "pods", "nodes"]
     verbs: ["get", "watch", "list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "watch", "list"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["ingresses"]
     verbs: ["get", "watch", "list"]
@@ -72,7 +75,7 @@ spec:
               drop:
                 - ALL
           args:
-            - --log-level=info
+            - --log-level=debug
             - --interval=10s
             - --source=service
             - --policy=sync

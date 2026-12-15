@@ -129,6 +129,14 @@ test-e2e-local: docker-build-e2e
 	cd $(E2E_TMP_DIR) && \
 	kubectl kuttl test; \
 	RET=$$?; \
+	if [ $$RET -ne 0 ]; then \
+		echo "=> E2E tests failed (exit $$RET). Dumping pod status and container logs..."; \
+		kubectl get pods -A || true; \
+		echo "--- external-dns logs ---"; \
+		kubectl logs deployment/external-dns -c external-dns --tail=200 || true; \
+		echo "--- webhook logs ---"; \
+		kubectl logs deployment/external-dns -c webhook --tail=200 || true; \
+	fi; \
 	echo "=> Cleaning up local test environment..."; \
 	kind delete cluster --name stackit-e2e; \
 	cd ../.. && rm -rf $(E2E_TMP_DIR); \

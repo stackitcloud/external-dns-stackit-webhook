@@ -151,7 +151,7 @@ func initProvider(ctx context.Context, logger *zap.Logger) (*stackitprovider.Sta
 		logger.With(zap.String("component", "stackitprovider")),
 		&stackitprovider.Config{
 			ProjectId:    projectID,
-			DomainFilter: endpoint.DomainFilter{Filters: domainFilter},
+			DomainFilter: *endpoint.NewDomainFilter(domainFilter),
 			DryRun:       dryRun,
 			Workers:      worker,
 		},

@@ -216,7 +216,7 @@ func TestZoneFetcherDeduplicatesAndFiltersSubstrings(t *testing.T) {
 		zap.NewNop(),
 		&Config{
 			ProjectId:    "1234",
-			DomainFilter: endpoint.DomainFilter{Filters: []string{"bar.com", "sub.bar.com"}},
+			DomainFilter: *endpoint.NewDomainFilter([]string{"bar.com", "sub.bar.com"}),
 			Workers:      1,
 		},
 		stackitconfig.WithHTTPClient(server.Client()),
