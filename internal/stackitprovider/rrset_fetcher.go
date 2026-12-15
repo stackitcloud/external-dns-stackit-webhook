@@ -80,7 +80,7 @@ func (r *rrSetFetcher) getRRSetForUpdateDeletion(
 
 	resultRRSet, found := findRRSet(change.DNSName, change.RecordType, domainRRSets)
 	if !found {
-		r.logger.Info("record not found on record sets", zap.String("name", change.DNSName))
+		r.logger.Debug("record not found on record sets", zap.String("record", change.DNSName), zap.String("zoneId", zone.Id))
 
 		return nil, fmt.Errorf("record not found on record sets")
 	}
