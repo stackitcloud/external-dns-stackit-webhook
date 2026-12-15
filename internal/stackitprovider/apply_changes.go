@@ -406,7 +406,7 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 	var wg sync.WaitGroup
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
-		go d.changeWorker(ctx, workerChannel, resultChannel, zoneTracker, failureTracker, &wg)
+		go d.changeWorker(ctx, globalCancel, workerChannel, resultChannel, zoneTracker, failureTracker, &wg)
 	}
 
 	for i := range tasks {
@@ -414,7 +414,7 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 	}
 	close(workerChannel)
 
-	globalAborted, errs := d.collectBatchResults(len(tasks), resultChannel, globalCancel, stats)
+	globalAborted, errs := d.collectBatchResults(len(tasks), resultChannel, stats)
 
 	wg.Wait()
 
@@ -424,7 +424,6 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 func (d *StackitDNSProvider) collectBatchResults(
 	taskCount int,
 	resultChannel <-chan error,
-	globalCancel context.CancelFunc,
 	stats *syncStats,
 ) (bool, []error) {
 	var errs []error
@@ -451,7 +450,6 @@ func (d *StackitDNSProvider) collectBatchResults(
 				"global error encountered during batch processing, canceling all remaining tasks",
 				errorFields(err)...,
 			)
-			globalCancel()
 		}
 	}
 
@@ -529,6 +527,7 @@ func getTaskLogFields(change changeTask) []zap.Field {
 // It respects both global context cancellation and per-zone abort states.
 func (d *StackitDNSProvider) changeWorker(
 	ctx context.Context,
+	globalCancel context.CancelFunc,
 	changes <-chan changeTask,
 	resultChannel chan<- error,
 	zoneTracker *zoneAbortTracker,
@@ -555,7 +554,7 @@ func (d *StackitDNSProvider) changeWorker(
 		err := d.executeChangeTask(ctx, change)
 		if err != nil {
 			failureTracker.markFailed(change.change)
-			d.recordWorkerError(change, err, zoneTracker)
+			d.recordWorkerError(change, err, zoneTracker, globalCancel)
 		}
 
 		resultChannel <- err
@@ -581,6 +580,7 @@ func (d *StackitDNSProvider) recordWorkerError(
 	change changeTask,
 	err error,
 	zoneTracker *zoneAbortTracker,
+	globalCancel context.CancelFunc,
 ) {
 	if errors.Is(err, context.Canceled) {
 		return
@@ -602,7 +602,7 @@ func (d *StackitDNSProvider) recordWorkerError(
 			logFields...,
 		)
 	case scopeGlobal:
-		// Handled by collectBatchResults via globalCancel.
+		globalCancel()
 	}
 }
 

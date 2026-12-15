@@ -888,7 +888,7 @@ func TestSyncStatsCountersAddUpToPlanned(t *testing.T) {
 	defer server.Close()
 
 	// Zone 1234 (test.com): first request succeeds, second returns 422 (zone abort),
-	//Zone 5678 (test2.com): returns 429 (global abort).
+	// Zone 5678 (test2.com): returns 429 (global abort).
 	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var payload stackitdnsclient.CreateRecordSetPayload
