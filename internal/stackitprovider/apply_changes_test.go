@@ -876,7 +876,6 @@ func TestJoinCappedErrors(t *testing.T) {
 	assert.ErrorContains(t, joined, "... and 5 more errors")
 }
 
-//nolint:funlen // keeps full end-to-end test setup and counter invariant assertions in one function
 func TestSyncStatsCountersAddUpToPlanned(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -968,6 +967,48 @@ func TestSyncStatsCountersAddUpToPlanned(t *testing.T) {
 		stats.skippedZoneAbort.Load() +
 		stats.skippedGlobalAbort.Load()
 	assert.Equal(t, int64(stats.planned), accountedTotal, "expected sum of all counters to equal planned")
+}
+
+func TestApplyChangesNilAndParentContextCanceled(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, getValidResponseZoneAllBytes(t), http.StatusOK)
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	assert.NoError(t, stackitDnsProvider.ApplyChanges(context.Background(), nil))
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	zones := getValidZoneResponseAll().Zones
+	batches := []changeBatch{
+		{
+			phase:  "create/txt",
+			action: CREATE,
+			endpoints: []*endpoint.Endpoint{
+				{DNSName: "txt.test.com", RecordType: endpoint.RecordTypeTXT, Targets: endpoint.Targets{"heritage=external-dns"}},
+			},
+		},
+		{
+			phase:  "create/other",
+			action: CREATE,
+			endpoints: []*endpoint.Endpoint{
+				{DNSName: "app.test.com", RecordType: endpoint.RecordTypeA, Targets: endpoint.Targets{"1.2.3.4"}},
+			},
+		},
+	}
+
+	stats := &syncStats{planned: 2}
+	err = stackitDnsProvider.executeBatches(canceledCtx, batches, zones, stats)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.True(t, stats.globalAborted)
+	assert.Equal(t, int64(2), stats.skippedGlobalAbort.Load())
 }
 
 // setUpCommonEndpoints for all change types.

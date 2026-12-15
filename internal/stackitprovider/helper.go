@@ -7,22 +7,32 @@ import (
 	stackitdnsclient "github.com/stackitcloud/stackit-sdk-go/services/dns/v1api"
 	"go.uber.org/zap"
 	"sigs.k8s.io/external-dns/endpoint"
+	"sigs.k8s.io/external-dns/provider"
 )
 
-// findBestMatchingZone finds the best matching zone for a given record set name. The criteria are
-// that the zone name is contained in the record set name and that the zone name is the longest
-// possible match. Eg foo.bar.com. would have precedence over bar.com. if rr set name is foo.bar.com.
+// findBestMatchingZone finds the best matching zone for a given record set name.
+// Matching is performed case-insensitively on DNS label boundaries (exact match or
+// subdomain suffix) and selects the longest matching zone name.
 func findBestMatchingZone(
 	rrSetName string,
 	zones []stackitdnsclient.Zone,
 ) (*stackitdnsclient.Zone, bool) {
-	count := 0
+	normalizedName := strings.TrimSuffix(strings.ToLower(rrSetName), ".")
+	if normalizedName == "" {
+		return nil, false
+	}
+
+	bestLen := 0
 	var domainZone *stackitdnsclient.Zone
 
 	for i := range zones {
 		zone := &zones[i]
-		if l := len(zone.DnsName); l > count && strings.Contains(rrSetName, zone.DnsName) {
-			count = l
+		normalizedZone := strings.TrimSuffix(strings.ToLower(zone.DnsName), ".")
+		if normalizedZone == "" || !zoneMatches(normalizedName, normalizedZone) {
+			continue
+		}
+		if len(normalizedZone) > bestLen {
+			bestLen = len(normalizedZone)
 			domainZone = zone
 		}
 	}
@@ -32,6 +42,10 @@ func findBestMatchingZone(
 	}
 
 	return domainZone, true
+}
+
+func zoneMatches(normalizedName, normalizedZone string) bool {
+	return normalizedName == normalizedZone || strings.HasSuffix(normalizedName, "."+normalizedZone)
 }
 
 // findRRSet finds a record set by name and type in a list of record sets.
@@ -49,31 +63,29 @@ func findRRSet(
 	return nil, false
 }
 
-// appendDotIfNotExists appends a dot to the end of a string if it doesn't already end with a dot.
-func appendDotIfNotExists(s string) string {
-	if !strings.HasSuffix(s, ".") {
-		return s + "."
-	}
-
-	return s
-}
-
 // modifyChange modifies a change to ensure it is valid for this stackitprovider.
 func modifyChange(change *endpoint.Endpoint) {
-	change.DNSName = appendDotIfNotExists(change.DNSName)
+	change.DNSName = provider.EnsureTrailingDot(change.DNSName)
+
+	switch change.RecordType {
+	case endpoint.RecordTypeCNAME, endpoint.RecordTypeMX, endpoint.RecordTypeSRV, endpoint.RecordTypeNS:
+		for i := range change.Targets {
+			change.Targets[i] = provider.EnsureTrailingDot(change.Targets[i])
+		}
+	}
 
 	if change.RecordTTL == 0 {
 		change.RecordTTL = 300
 	}
 }
 
-// getStackitRecordSetPayload returns a stackitdnsclient.RecordSetPayload from a change for the api client.
+// getStackitRecordSetPayload returns a stackitdnsclient.CreateRecordSetPayload from a change for the api client.
 func getStackitRecordSetPayload(change *endpoint.Endpoint) stackitdnsclient.CreateRecordSetPayload {
 	records := make([]stackitdnsclient.RecordPayload, len(change.Targets))
 	for i := range change.Targets {
 		content := change.Targets[i]
 
-		if change.RecordType == txtRecord {
+		if change.RecordType == endpoint.RecordTypeTXT {
 			content = formatTXTContent(content)
 		}
 
@@ -96,7 +108,7 @@ func getStackitPartialUpdateRecordSetPayload(change *endpoint.Endpoint) stackitd
 	for i := range change.Targets {
 		content := change.Targets[i]
 
-		if change.RecordType == txtRecord {
+		if change.RecordType == endpoint.RecordTypeTXT {
 			content = formatTXTContent(content)
 		}
 
@@ -112,7 +124,7 @@ func getStackitPartialUpdateRecordSetPayload(change *endpoint.Endpoint) stackitd
 	}
 }
 
-// getLogFields returns a log.Fields object for a change.
+// getLogFields returns a slice of structured zap fields for a change.
 func getLogFields(change *endpoint.Endpoint, action string, zone *stackitdnsclient.Zone) []zap.Field {
 	return []zap.Field{
 		zap.String("record", change.DNSName),

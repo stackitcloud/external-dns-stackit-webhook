@@ -178,6 +178,10 @@ func resolveOwnedRecordName(ep *endpoint.Endpoint) string {
 // Record-level and zone-level failures are isolated so healthy records and zones
 // continue to be managed, while global errors abort immediately to prevent self-DoS.
 func (d *StackitDNSProvider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
+	if changes == nil {
+		return nil
+	}
+
 	totalPlanned := len(changes.Create) + len(changes.UpdateNew) + len(changes.Delete)
 	if totalPlanned == 0 {
 		return nil
@@ -265,11 +269,15 @@ func (d *StackitDNSProvider) executeBatches(
 			zap.Duration("duration", time.Since(phaseStart)),
 		)
 
-		if globalAborted {
+		if globalAborted || ctx.Err() != nil {
 			stats.recordRemainingAsGlobalAbort(batches[i+1:])
 
 			break
 		}
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil && len(errs) == 0 {
+		errs = append(errs, ctxErr)
 	}
 
 	return joinCappedErrors(errs)
@@ -330,7 +338,7 @@ func joinCappedErrors(errs []error) error {
 func splitTXTAndOther(endpoints []*endpoint.Endpoint) ([]*endpoint.Endpoint, []*endpoint.Endpoint) {
 	var txt, other []*endpoint.Endpoint
 	for _, ep := range endpoints {
-		if ep.RecordType == txtRecord {
+		if ep.RecordType == endpoint.RecordTypeTXT {
 			txt = append(txt, ep)
 		} else {
 			other = append(other, ep)
