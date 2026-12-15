@@ -223,11 +223,11 @@ func TestFailFastCancellation(t *testing.T) {
 	stackitDnsProvider, err := getDefaultTestProvider(server)
 	assert.NoError(t, err)
 
-	// Create a large batch of changes to ensure the queue fills up and tests the cancellation
+	// Create a large batch of changes in zone 1234 (test.com) to ensure the queue fills up and tests zone cancellation
 	endpoints := make([]*endpoint.Endpoint, 0, 50)
 	for i := 0; i < 50; i++ {
 		endpoints = append(endpoints, &endpoint.Endpoint{
-			DNSName:    fmt.Sprintf("test%d.com", i),
+			DNSName:    fmt.Sprintf("sub%d.test.com", i),
 			Targets:    endpoint.Targets{"1.2.3.4"},
 			RecordType: "A",
 		})
@@ -241,8 +241,170 @@ func TestFailFastCancellation(t *testing.T) {
 	assert.Error(t, err)
 
 	// If fail-fast is working, the request count should be significantly less than 50
-	// because the context cancellation stops the remaining workers from executing HTTP requests.
+	// because the zone abort stops the remaining workers from executing HTTP requests for that zone.
 	assert.Less(t, int(requestCount.Load()), 50, "expected fail-fast to cancel remaining requests")
+}
+
+func TestPerZoneIsolationOnQuotaExceeded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+	validRRSetResponse := getValidResponseRRSetAllBytes(t)
+
+	var zone1234Requests atomic.Int32
+	var zone5678Requests atomic.Int32
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	// Zone 1234 fails with 422 Quota Exceeded
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		zone1234Requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write([]byte(`{"message": "quota exceeded"}`))
+	})
+
+	// Zone 5678 succeeds
+	mux.HandleFunc("/v1/projects/1234/zones/5678/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		zone5678Requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		w.Write(validRRSetResponse)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	endpoints := make([]*endpoint.Endpoint, 0, 20)
+	for i := 0; i < 10; i++ {
+		endpoints = append(endpoints, &endpoint.Endpoint{
+			DNSName:    fmt.Sprintf("sub%d.test.com", i),
+			Targets:    endpoint.Targets{"1.2.3.4"},
+			RecordType: "A",
+		})
+	}
+	for i := 0; i < 10; i++ {
+		endpoints = append(endpoints, &endpoint.Endpoint{
+			DNSName:    fmt.Sprintf("sub%d.test2.com", i),
+			Targets:    endpoint.Targets{"5.6.7.8"},
+			RecordType: "A",
+		})
+	}
+
+	changes := &plan.Changes{
+		Create: endpoints,
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.Error(t, err)
+
+	// Zone 1234 should have aborted after the first 422 error (with 1 worker in getDefaultTestProvider)
+	assert.Equal(t, 1, int(zone1234Requests.Load()), "expected zone 1234 to abort after first quota error")
+	// Zone 5678 should have processed all 10 records despite Zone 1234 failing
+	assert.Equal(t, 10, int(zone5678Requests.Load()), "expected healthy zone 5678 to process all records")
+}
+
+func TestRecordLevelErrorsDoNotStopHealthyRecords(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+	validRRSetResponse := getValidResponseRRSetAllBytes(t)
+
+	var zone1234Requests atomic.Int32
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	// First request in zone 1234 returns 400 Bad Request, subsequent requests succeed
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		count := zone1234Requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if count == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"message": "invalid record"}`))
+
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		w.Write(validRRSetResponse)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	changes := &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			// 1. Unmatched zone error
+			{DNSName: "unmatched.invalid.org", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+			// 2. TXT record (succeeds in createTXT batch if not first, or test within same batch)
+			{DNSName: "bad.test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+			// 3. Healthy record in the same zone
+			{DNSName: "good1.test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+			// 4. Another healthy record in the same zone
+			{DNSName: "good2.test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+		},
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.Error(t, err)
+	assert.ErrorContains(t, err, "no matching zone found for unmatched.invalid.org")
+
+	// All 3 valid-zone records should have been attempted (1 failed with 400, 2 succeeded)
+	assert.Equal(t, 3, int(zone1234Requests.Load()), "expected all records in matching zone to be processed despite 400 and unmatched zone errors")
+}
+
+func TestGlobalErrorCancelsAllZonesAndBatches(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+
+	var totalRequests atomic.Int32
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	// Return 429 Too Many Requests (global error)
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		totalRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"message": "rate limit exceeded"}`))
+	})
+	mux.HandleFunc("/v1/projects/1234/zones/5678/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		totalRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	changes := &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			// Phase 5 (createTXT) - hits 429 on zone 1234
+			{DNSName: "txt1.test.com", Targets: endpoint.Targets{"heritage=external-dns"}, RecordType: "TXT"},
+			{DNSName: "txt2.test2.com", Targets: endpoint.Targets{"heritage=external-dns"}, RecordType: "TXT"},
+			// Phase 6 (createOther) - should never be reached because global abort stops subsequent batches
+			{DNSName: "app1.test2.com", Targets: endpoint.Targets{"5.6.7.8"}, RecordType: "A"},
+		},
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.Error(t, err)
+	assert.Equal(t, 1, int(totalRequests.Load()), "expected global 429 error to abort remaining tasks and subsequent batches across all zones")
 }
 
 // setUpCommonEndpoints for all change types.

@@ -1,6 +1,9 @@
 package stackitprovider
 
-import "sigs.k8s.io/external-dns/endpoint"
+import (
+	stackitdnsclient "github.com/stackitcloud/stackit-sdk-go/services/dns/v1api"
+	"sigs.k8s.io/external-dns/endpoint"
+)
 
 const (
 	CREATE = "CREATE"
@@ -17,6 +20,7 @@ type ErrorMessage struct {
 type changeTask struct {
 	change *endpoint.Endpoint
 	action string
+	zone   stackitdnsclient.Zone
 }
 
 // endpointError is a list of endpoints and an error to pass to workers.

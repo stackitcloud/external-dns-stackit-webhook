@@ -67,33 +67,23 @@ func (r *rrSetFetcher) fetchRecords(
 	return result, nil
 }
 
-// getRRSetForUpdateDeletion returns the record set to be deleted and the zone it belongs to.
+// getRRSetForUpdateDeletion returns the record set to be updated or deleted in the given zone.
 func (r *rrSetFetcher) getRRSetForUpdateDeletion(
 	ctx context.Context,
 	change *endpoint.Endpoint,
-	zones []stackitdnsclient.Zone,
-) (*stackitdnsclient.Zone, *stackitdnsclient.RecordSet, error) {
-	resultZone, found := findBestMatchingZone(change.DNSName, zones)
-	if !found {
-		r.logger.Error(
-			"record set name contains no zone dns name",
-			zap.String("name", change.DNSName),
-		)
-
-		return nil, nil, fmt.Errorf("record set name contains no zone dns name")
-	}
-
-	domainRRSets, err := r.fetchRecords(ctx, resultZone.Id, &change.DNSName)
+	zone stackitdnsclient.Zone,
+) (*stackitdnsclient.RecordSet, error) {
+	domainRRSets, err := r.fetchRecords(ctx, zone.Id, &change.DNSName)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	resultRRSet, found := findRRSet(change.DNSName, change.RecordType, domainRRSets)
 	if !found {
 		r.logger.Info("record not found on record sets", zap.String("name", change.DNSName))
 
-		return nil, nil, fmt.Errorf("record not found on record sets")
+		return nil, fmt.Errorf("record not found on record sets")
 	}
 
-	return resultZone, resultRRSet, nil
+	return resultRRSet, nil
 }
