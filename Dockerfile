@@ -1,6 +1,7 @@
-FROM gcr.io/distroless/static-debian13:nonroot
+FROM --platform=$TARGETPLATFORM gcr.io/distroless/static-debian13:nonroot
 
-COPY external-dns-stackit-webhook /external-dns-stackit-webhook
+ARG TARGETPLATFORM
+COPY ${TARGETPLATFORM}/external-dns-stackit-webhook /external-dns-stackit-webhook
 
 USER nonroot:nonroot
 

@@ -20,8 +20,9 @@ build:
 	CGO_ENABLED=0 go build -ldflags "-s -w" -o ./bin/external-dns-stackit-webhook -v cmd/webhook/main.go
 
 .PHONY: docker-build
-docker-build:
-	docker build -t $(IMG) -f Dockerfile .
+docker-build: build-linux
+	docker build --platform linux/$(TARGET_ARCH) -t $(IMG) -f Dockerfile .
+	rm -rf ./linux
 
 test:
 	go test -race ./...
@@ -60,14 +61,15 @@ run:
 clean:
 	rm -rf ./bin
 	rm -rf ./out
+	rm -rf ./linux
 
 GO_RELEASER = bin/goreleaser
 $(GO_RELEASER):
-	GOBIN=$(PWD)/bin go install github.com/goreleaser/goreleaser@latest
+	GOBIN=$(PWD)/bin go install github.com/goreleaser/goreleaser/v2@latest
 
 .PHONY: release-check
 release-check: $(GO_RELEASER) ## Check if the release will work
-	GITHUB_SERVER_URL=github.com GITHUB_REPOSITORY=stackitcloud/external-dns-stackit-webhook REGISTRY=$(REGISTRY) IMAGE_NAME=$(IMAGE_NAME) $(GO_RELEASER) release --snapshot --clean --skip-publish
+	GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=stackitcloud/external-dns-stackit-webhook REGISTRY=$(REGISTRY) IMAGE_NAME=$(IMAGE_NAME) $(GO_RELEASER) release --snapshot --clean --skip=publish
 
 GO_LICENSES = bin/go-licenses
 $(GO_LICENSES):
@@ -86,15 +88,17 @@ license-report: $(GO_LICENSES) reports ## Create licenses report against code.
 # ==============================================================================
 
 E2E_TMP_DIR = tests/e2e-tmp
+TARGET_ARCH ?= $(shell go env GOARCH)
 
 .PHONY: build-linux
 build-linux:
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(shell go env GOARCH) go build -ldflags "-s -w" -o ./external-dns-stackit-webhook -v cmd/webhook/main.go
+	mkdir -p ./linux/$(TARGET_ARCH)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(TARGET_ARCH) go build -ldflags "-s -w" -o ./linux/$(TARGET_ARCH)/external-dns-stackit-webhook -v cmd/webhook/main.go
 
 .PHONY: docker-build-e2e
 docker-build-e2e: build-linux
-	docker build -t stackitcloud/external-dns-stackit-webhook:e2e -f Dockerfile .
-	rm ./external-dns-stackit-webhook # Clean up the binary after build
+	docker build --platform linux/$(TARGET_ARCH) -t stackitcloud/external-dns-stackit-webhook:e2e -f Dockerfile .
+	rm -rf ./linux # Clean up the staged binary after build
 
 # Run this to test the webhook locally
 test-e2e-local: docker-build-e2e
