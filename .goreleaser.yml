@@ -68,6 +68,8 @@ dockers_v2:
 checksum:
   disable: false
   name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+sboms:
+  - artifacts: archive
 dist: dist
 changelog:
   use: github

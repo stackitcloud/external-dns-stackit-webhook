@@ -38,16 +38,35 @@ func (z *zoneFetcher) zones(ctx context.Context) ([]stackitdnsclient.Zone, error
 	}
 
 	var result []stackitdnsclient.Zone
-	// send one request per filter
+	seen := make(map[string]struct{})
+	// Send one request per filter, deduplicating by zone ID and verifying exact domain-filter matches
+	// because DnsNameLike performs a substring match server-side.
 	for _, filter := range z.domainFilter.Filters {
 		zones, err := z.fetchZones(new(z.apiClient.DefaultAPI.ListZones(ctx, z.projectId).ActiveEq(true).DnsNameLike(filter)))
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, zones...)
+		result = z.appendMatchingZones(result, seen, zones)
 	}
 
 	return result, nil
+}
+
+func (z *zoneFetcher) appendMatchingZones(
+	result []stackitdnsclient.Zone,
+	seen map[string]struct{},
+	zones []stackitdnsclient.Zone,
+) []stackitdnsclient.Zone {
+	for i := range zones {
+		zone := &zones[i]
+		if _, exists := seen[zone.Id]; exists || !z.domainFilter.Match(zone.DnsName) {
+			continue
+		}
+		seen[zone.Id] = struct{}{}
+		result = append(result, *zone)
+	}
+
+	return result
 }
 
 // fetchZones fetches all []stackitdnsclient.Zone from STACKIT DNS API.

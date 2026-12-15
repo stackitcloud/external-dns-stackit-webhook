@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -26,13 +27,10 @@ func NewMetricsMiddleware(collector metricscollector.HttpApiMetrics) fiber.Handl
 
 		// Continue with the chain of middleware and handlers.
 		err := c.Next()
-		if err != nil {
-			return err
-		}
 
 		method := strings.Clone(c.Method())
-		path := matchedRoutePath(c)
-		status := c.Response().StatusCode()
+		status := resolveStatusCode(c, err)
+		path := matchedRoutePath(c, status)
 
 		collector.CollectRequest(method, path, status)
 		collector.CollectTotalRequests()
@@ -40,11 +38,27 @@ func NewMetricsMiddleware(collector metricscollector.HttpApiMetrics) fiber.Handl
 		collector.CollectRequestResponseSize(method, path, float64(len(c.Response().Body())))
 		collector.CollectRequestDuration(method, path, time.Since(started).Seconds())
 
-		return nil
+		return err
 	}
 }
 
-func matchedRoutePath(c *fiber.Ctx) string {
+func resolveStatusCode(c *fiber.Ctx, err error) int {
+	if err != nil {
+		var fiberErr *fiber.Error
+		if errors.As(err, &fiberErr) {
+			return fiberErr.Code
+		}
+
+		return fiber.StatusInternalServerError
+	}
+
+	return c.Response().StatusCode()
+}
+
+func matchedRoutePath(c *fiber.Ctx, status int) string {
+	if status == fiber.StatusNotFound {
+		return unmatchedRoutePath
+	}
 	if route := c.Route(); route != nil && route.Path != "" {
 		return strings.Clone(route.Path)
 	}

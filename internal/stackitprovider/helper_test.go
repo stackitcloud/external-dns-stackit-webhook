@@ -158,6 +158,7 @@ func TestFindRRSet(t *testing.T) {
 		wantFound  bool
 	}{
 		{"Matching RRSet", "www.foo.com", "A", &rrSets[0], true},
+		{"Case-Insensitive Matching RRSet", "WWW.FOO.COM", "a", &rrSets[0], true},
 		{"No Matching RRSet", "www.test.com", "A", nil, false},
 	}
 

@@ -157,21 +157,27 @@ func newRequestLoggerMiddleware(logger *zap.Logger) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		started := time.Now()
 		err := c.Next()
+		status := resolveStatusCode(c, err)
 
 		fields := []zap.Field{
 			zap.String("method", c.Method()),
-			zap.String("path", matchedRoutePath(c)),
-			zap.Int("status", c.Response().StatusCode()),
+			zap.String("path", matchedRoutePath(c, status)),
+			zap.Int("status", status),
 			zap.Duration("latency", time.Since(started)),
 		}
 		if err != nil {
-			logger.Error("http request error", append(fields, zap.Error(err))...)
-
-			return err
+			fields = append(fields, zap.Error(err))
 		}
 
-		logger.Debug("http request completed", fields...)
+		switch {
+		case status >= fiber.StatusInternalServerError:
+			logger.Error("http request failed", fields...)
+		case status >= fiber.StatusBadRequest:
+			logger.Warn("http request client error", fields...)
+		default:
+			logger.Debug("http request completed", fields...)
+		}
 
-		return nil
+		return err
 	}
 }

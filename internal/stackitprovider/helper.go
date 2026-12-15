@@ -48,14 +48,14 @@ func zoneMatches(normalizedName, normalizedZone string) bool {
 	return normalizedName == normalizedZone || strings.HasSuffix(normalizedName, "."+normalizedZone)
 }
 
-// findRRSet finds a record set by name and type in a list of record sets.
+// findRRSet finds a record set by name and type (case-insensitively) in a list of record sets.
 func findRRSet(
 	rrSetName, recordType string,
 	rrSets []stackitdnsclient.RecordSet,
 ) (*stackitdnsclient.RecordSet, bool) {
 	for i := range rrSets {
 		rrSet := &rrSets[i]
-		if rrSet.Name == rrSetName && string(rrSet.Type) == recordType {
+		if strings.EqualFold(rrSet.Name, rrSetName) && strings.EqualFold(string(rrSet.Type), recordType) {
 			return rrSet, true
 		}
 	}

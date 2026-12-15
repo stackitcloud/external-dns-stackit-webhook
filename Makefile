@@ -17,7 +17,7 @@ download:
 
 .PHONY: build
 build:
-	CGO_ENABLED=0 go build -ldflags "-s -w" -o ./bin/external-dns-stackit-webhook -v cmd/webhook/main.go
+	CGO_ENABLED=0 go build -ldflags "-s -w -X 'main.Version=$(BUILD_VERSION)' -X 'main.Gitsha=$(BUILD_COMMIT)'" -o ./bin/external-dns-stackit-webhook -v cmd/webhook/main.go
 
 .PHONY: docker-build
 docker-build: build-linux
@@ -93,7 +93,7 @@ TARGET_ARCH ?= $(shell go env GOARCH)
 .PHONY: build-linux
 build-linux:
 	mkdir -p ./linux/$(TARGET_ARCH)
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(TARGET_ARCH) go build -ldflags "-s -w" -o ./linux/$(TARGET_ARCH)/external-dns-stackit-webhook -v cmd/webhook/main.go
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(TARGET_ARCH) go build -ldflags "-s -w -X 'main.Version=$(BUILD_VERSION)' -X 'main.Gitsha=$(BUILD_COMMIT)'" -o ./linux/$(TARGET_ARCH)/external-dns-stackit-webhook -v cmd/webhook/main.go
 
 .PHONY: docker-build-e2e
 docker-build-e2e: build-linux

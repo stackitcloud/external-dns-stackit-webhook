@@ -354,6 +354,54 @@ func TestWorkloadIdentityAuthErrors(t *testing.T) {
 	})
 }
 
+func TestWorkloadIdentityTokenPathFromEnv(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts valid STACKIT_FEDERATED_TOKEN_FILE from environment", func(t *testing.T) {
+		t.Parallel()
+
+		env := func(key string) string {
+			switch key {
+			case ServiceAccountEmailEnv:
+				return testSAEmail
+			case FederatedTokenFileEnv:
+				return testWIFTokenPath
+			default:
+				return ""
+			}
+		}
+
+		options, err := setConfigOptionsWithEnv(context.Background(), &WebhookAuthConfig{
+			BaseURL:    testBaseURL,
+			WIFEnabled: true,
+		}, env)
+		assert.NoError(t, err)
+		assert.Len(t, options, 6)
+	})
+
+	t.Run("rejects invalid STACKIT_FEDERATED_TOKEN_FILE from environment", func(t *testing.T) {
+		t.Parallel()
+
+		env := func(key string) string {
+			switch key {
+			case ServiceAccountEmailEnv:
+				return testSAEmail
+			case FederatedTokenFileEnv:
+				return "/etc/passwd"
+			default:
+				return ""
+			}
+		}
+
+		options, err := setConfigOptionsWithEnv(context.Background(), &WebhookAuthConfig{
+			BaseURL:    testBaseURL,
+			WIFEnabled: true,
+		}, env)
+		assert.ErrorContains(t, err, "auth-wif-token-path")
+		assert.Nil(t, options)
+	})
+}
+
 func TestNewHTTPClientIsolationAndHardening(t *testing.T) {
 	t.Parallel()
 

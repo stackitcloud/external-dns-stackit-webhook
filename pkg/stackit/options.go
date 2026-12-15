@@ -21,6 +21,10 @@ const (
 	// and stackit-pod-identity-webhook to provide the service account email for WIF.
 	ServiceAccountEmailEnv = "STACKIT_SERVICE_ACCOUNT_EMAIL"
 
+	// FederatedTokenFileEnv is the environment variable used by the STACKIT SDK
+	// and stackit-pod-identity-webhook to provide the projected OIDC token path for WIF.
+	FederatedTokenFileEnv = "STACKIT_FEDERATED_TOKEN_FILE" //nolint:gosec // environment variable name, not a credential
+
 	// AllowedKeyPathPrefix is the required directory prefix for mounted service account key files.
 	AllowedKeyPathPrefix = "/var/run/secrets/stackit/"
 
@@ -191,12 +195,16 @@ func appendWorkloadIdentityOptions(
 		stackitconfig.WithServiceAccountEmail(email),
 	)
 
-	if len(cfg.WIFTokenPath) > 0 {
-		tokenPath, err := validateFilePath(cfg.WIFTokenPath, AllowedWIFTokenPathPrefix, "auth-wif-token-path")
+	tokenPath := strings.TrimSpace(cfg.WIFTokenPath)
+	if tokenPath == "" {
+		tokenPath = strings.TrimSpace(lookupEnv(FederatedTokenFileEnv))
+	}
+	if len(tokenPath) > 0 {
+		validatedTokenPath, err := validateFilePath(tokenPath, AllowedWIFTokenPathPrefix, "auth-wif-token-path")
 		if err != nil {
 			return nil, err
 		}
-		options = append(options, stackitconfig.WithWorkloadIdentityFederationPath(tokenPath))
+		options = append(options, stackitconfig.WithWorkloadIdentityFederationPath(validatedTokenPath))
 	}
 
 	if len(cfg.TokenURL) > 0 {
