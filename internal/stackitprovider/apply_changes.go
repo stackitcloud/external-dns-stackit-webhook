@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/stackitcloud/stackit-sdk-go/core/oapierror"
@@ -14,6 +17,10 @@ import (
 	"sigs.k8s.io/external-dns/plan"
 )
 
+const maxJoinedErrors = 10
+
+var errZoneAborted = errors.New("zone aborted")
+
 // errorScope classifies the impact radius of an error during ApplyChanges.
 type errorScope int
 
@@ -22,12 +29,20 @@ const (
 	// Other records and zones continue processing.
 	scopeRecord errorScope = iota
 	// scopeZone indicates a zone-wide constraint error (e.g., 422 quota limit).
-	// Remaining tasks for the affected zone are aborted, while other zones continue.
+	// Remaining CREATE tasks for the affected zone are aborted, while other zones
+	// and DELETE/UPDATE operations (which free or maintain quota) continue.
 	scopeZone
-	// scopeGlobal indicates a systemic API/auth/rate-limit error (e.g., 401, 403, 429, 5xx).
+	// scopeGlobal indicates a systemic API/auth/rate-limit/network error (e.g., 401, 403, 429, 5xx, timeout).
 	// All active and pending tasks across all zones are aborted immediately.
 	scopeGlobal
 )
+
+type changeBatch struct {
+	endpoints        []*endpoint.Endpoint
+	action           string
+	recordFailuresTo *failedRecordTracker
+	skipIfFailedIn   *failedRecordTracker
+}
 
 // zoneAbortTracker tracks zones that have encountered a zone-level error (such as quota exhaustion).
 type zoneAbortTracker struct {
@@ -61,6 +76,55 @@ func (t *zoneAbortTracker) isAborted(zoneID string) bool {
 	return t.aborted[zoneID]
 }
 
+// failedRecordTracker tracks record names whose prerequisite phase failed
+// so dependent operations in a subsequent phase can be skipped to prevent orphaned records.
+type failedRecordTracker struct {
+	mu     sync.RWMutex
+	failed map[string]bool
+}
+
+func newFailedRecordTracker() *failedRecordTracker {
+	return &failedRecordTracker{
+		failed: make(map[string]bool),
+	}
+}
+
+func (t *failedRecordTracker) markFailed(ep *endpoint.Endpoint) {
+	if t == nil || ep == nil {
+		return
+	}
+
+	name := resolveOwnedRecordName(ep)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.failed[name] = true
+}
+
+func (t *failedRecordTracker) isFailed(ep *endpoint.Endpoint) bool {
+	if t == nil || ep == nil {
+		return false
+	}
+
+	name := resolveOwnedRecordName(ep)
+
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	return t.failed[name]
+}
+
+func resolveOwnedRecordName(ep *endpoint.Endpoint) string {
+	if ep.Labels != nil {
+		if owned, ok := ep.Labels[endpoint.OwnedRecordLabelKey]; ok && owned != "" {
+			return strings.TrimSuffix(owned, ".")
+		}
+	}
+
+	return strings.TrimSuffix(ep.DNSName, ".")
+}
+
 // ApplyChanges applies a given set of DNS changes to the STACKIT DNS API.
 // It enforces a phase-based execution order to prevent orphaned records
 // and mitigate quota limit issues (e.g., max 10k records per zone).
@@ -83,30 +147,24 @@ func (d *StackitDNSProvider) ApplyChanges(ctx context.Context, changes *plan.Cha
 	updateTXT, updateOther := splitTXTAndOther(changes.UpdateNew)
 	createTXT, createOther := splitTXTAndOther(changes.Create)
 
-	batches := [][]*endpoint.Endpoint{
-		deleteOther,
-		deleteTXT,
-		updateTXT,
-		updateOther,
-		createTXT,
-		createOther,
-	}
-	actions := []string{
-		DELETE,
-		DELETE,
-		UPDATE,
-		UPDATE,
-		CREATE,
-		CREATE,
+	failedDeletes := newFailedRecordTracker()
+	failedCreates := newFailedRecordTracker()
+
+	batches := []changeBatch{
+		{endpoints: deleteOther, action: DELETE, recordFailuresTo: failedDeletes},
+		{endpoints: deleteTXT, action: DELETE, skipIfFailedIn: failedDeletes},
+		{endpoints: updateTXT, action: UPDATE},
+		{endpoints: updateOther, action: UPDATE},
+		{endpoints: createTXT, action: CREATE, recordFailuresTo: failedCreates},
+		{endpoints: createOther, action: CREATE, skipIfFailedIn: failedCreates},
 	}
 
-	return d.executeBatches(ctx, batches, actions, zones)
+	return d.executeBatches(ctx, batches, zones)
 }
 
 func (d *StackitDNSProvider) executeBatches(
 	ctx context.Context,
-	batches [][]*endpoint.Endpoint,
-	actions []string,
+	batches []changeBatch,
 	zones []stackitdnsclient.Zone,
 ) error {
 	globalCtx, globalCancel := context.WithCancel(ctx)
@@ -115,29 +173,44 @@ func (d *StackitDNSProvider) executeBatches(
 	zoneTracker := newZoneAbortTracker()
 	var errs []error
 
-	for i, endpoints := range batches {
-		if len(endpoints) == 0 {
+	for i := range batches {
+		batch := &batches[i]
+		if len(batch.endpoints) == 0 {
 			continue
 		}
 
-		tasks, resolveErrs := d.buildRRSetTasks(endpoints, actions[i], zones)
+		tasks, resolveErrs := d.buildRRSetTasks(batch, zones)
 		errs = append(errs, resolveErrs...)
 
 		if len(tasks) == 0 {
 			continue
 		}
 
-		batchErr, globalAborted := d.handleRRSetWithWorkers(globalCtx, globalCancel, tasks, zoneTracker)
-		if batchErr != nil {
-			errs = append(errs, batchErr)
-		}
+		globalAborted, batchErrs := d.handleRRSetWithWorkers(globalCtx, globalCancel, tasks, zoneTracker, batch.recordFailuresTo)
+		errs = append(errs, batchErrs...)
 
 		if globalAborted {
 			break
 		}
 	}
 
-	return errors.Join(errs...)
+	return joinCappedErrors(errs)
+}
+
+func joinCappedErrors(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+
+	if len(errs) <= maxJoinedErrors {
+		return errors.Join(errs...)
+	}
+
+	capped := make([]error, 0, maxJoinedErrors+1)
+	capped = append(capped, errs[:maxJoinedErrors]...)
+	capped = append(capped, fmt.Errorf("... and %d more errors", len(errs)-maxJoinedErrors))
+
+	return errors.Join(capped...)
 }
 
 // splitTXTAndOther separates TXT records from all other record types.
@@ -156,27 +229,38 @@ func splitTXTAndOther(endpoints []*endpoint.Endpoint) ([]*endpoint.Endpoint, []*
 }
 
 // buildRRSetTasks resolves the target zone for each endpoint and wraps valid changes into executable tasks.
-// Endpoints without a matching zone are recorded as errors without blocking valid endpoints.
+// Endpoints without a matching zone or whose prerequisite phase failed are skipped without blocking valid endpoints.
 func (d *StackitDNSProvider) buildRRSetTasks(
-	endpoints []*endpoint.Endpoint,
-	action string,
+	batch *changeBatch,
 	zones []stackitdnsclient.Zone,
 ) ([]changeTask, []error) {
-	tasks := make([]changeTask, 0, len(endpoints))
+	tasks := make([]changeTask, 0, len(batch.endpoints))
 	var errs []error
 
-	for _, change := range endpoints {
+	for _, change := range batch.endpoints {
+		if batch.skipIfFailedIn.isFailed(change) {
+			d.logger.Warn(
+				"skipping dependent record set change due to failure in prerequisite phase",
+				zap.String("name", change.DNSName),
+				zap.String("type", change.RecordType),
+				zap.String("action", batch.action),
+			)
+
+			continue
+		}
+
 		resultZone, found := findBestMatchingZone(change.DNSName, zones)
 		if !found {
 			err := fmt.Errorf("no matching zone found for %s", change.DNSName)
-			d.logger.Error("skipping record set change without matching zone", zap.String("name", change.DNSName), zap.String("action", action))
+			d.logger.Error("skipping record set change without matching zone", zap.String("name", change.DNSName), zap.String("action", batch.action))
+			batch.recordFailuresTo.markFailed(change)
 			errs = append(errs, err)
 
 			continue
 		}
 
 		tasks = append(tasks, changeTask{
-			action: action,
+			action: batch.action,
 			change: change,
 			zone:   resultZone,
 		})
@@ -192,14 +276,16 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 	globalCancel context.CancelFunc,
 	tasks []changeTask,
 	zoneTracker *zoneAbortTracker,
-) (error, bool) {
+	failureTracker *failedRecordTracker,
+) (bool, []error) {
 	workerChannel := make(chan changeTask, len(tasks))
 	resultChannel := make(chan error, len(tasks))
 
+	workerCount := min(d.workers, len(tasks))
 	var wg sync.WaitGroup
-	for i := 0; i < d.workers; i++ {
+	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
-		go d.changeWorker(ctx, workerChannel, resultChannel, zoneTracker, &wg)
+		go d.changeWorker(ctx, workerChannel, resultChannel, zoneTracker, failureTracker, &wg)
 	}
 
 	for i := range tasks {
@@ -207,20 +293,21 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 	}
 	close(workerChannel)
 
-	errs, globalAborted := d.collectBatchResults(len(tasks), resultChannel, globalCancel)
+	globalAborted, errs := d.collectBatchResults(len(tasks), resultChannel, globalCancel)
 
 	wg.Wait()
 
-	return errors.Join(errs...), globalAborted
+	return globalAborted, errs
 }
 
 func (d *StackitDNSProvider) collectBatchResults(
 	taskCount int,
 	resultChannel <-chan error,
 	globalCancel context.CancelFunc,
-) ([]error, bool) {
+) (bool, []error) {
 	var errs []error
 	globalAborted := false
+	skippedZoneTasks := 0
 
 	for i := 0; i < taskCount; i++ {
 		err := <-resultChannel
@@ -228,34 +315,43 @@ func (d *StackitDNSProvider) collectBatchResults(
 			continue
 		}
 
-		errs = append(errs, err)
-		if d.handleTaskError(err, globalCancel, globalAborted) {
-			globalAborted = true
+		if errors.Is(err, errZoneAborted) {
+			skippedZoneTasks++
+
+			continue
 		}
-	}
 
-	return errs, globalAborted
-}
-
-func (d *StackitDNSProvider) handleTaskError(
-	err error,
-	globalCancel context.CancelFunc,
-	alreadyAborted bool,
-) bool {
-	if classifyError(err) == scopeGlobal {
-		if !alreadyAborted {
+		errs = append(errs, err)
+		if !globalAborted && classifyError(err) == scopeGlobal {
+			globalAborted = true
 			d.logger.Error("global error encountered during batch processing, canceling all remaining tasks", zap.Error(err))
 			globalCancel()
 		}
-
-		return true
 	}
 
-	return alreadyAborted
+	if skippedZoneTasks > 0 {
+		d.logger.Debug("skipped tasks due to zone abort", zap.Int("skippedCount", skippedZoneTasks))
+	}
+
+	return globalAborted, errs
 }
 
 // classifyError determines whether an error affects only a single record, an entire zone, or the entire provider.
 func classifyError(err error) errorScope {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return scopeGlobal
+	}
+
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return scopeGlobal
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return scopeGlobal
+	}
+
 	var oapiErr *oapierror.GenericOpenAPIError
 	if errors.As(err, &oapiErr) {
 		switch oapiErr.StatusCode {
@@ -278,38 +374,49 @@ func (d *StackitDNSProvider) changeWorker(
 	changes <-chan changeTask,
 	resultChannel chan<- error,
 	zoneTracker *zoneAbortTracker,
+	failureTracker *failedRecordTracker,
 	wg *sync.WaitGroup,
 ) {
 	defer wg.Done()
 
 	for change := range changes {
 		if err := ctx.Err(); err != nil {
+			failureTracker.markFailed(change.change)
 			resultChannel <- err
 
 			continue
 		}
 
 		if change.action == CREATE && zoneTracker.isAborted(change.zone.Id) {
-			resultChannel <- context.Canceled
+			failureTracker.markFailed(change.change)
+			resultChannel <- errZoneAborted
 
 			continue
 		}
 
-		var err error
-		switch change.action {
-		case CREATE:
-			err = d.createRRSet(ctx, change.change, change.zone)
-		case UPDATE:
-			err = d.updateRRSet(ctx, change.change, change.zone)
-		case DELETE:
-			err = d.deleteRRSet(ctx, change.change, change.zone)
+		err := d.executeChangeTask(ctx, change)
+		if err != nil {
+			failureTracker.markFailed(change.change)
+			d.recordWorkerError(change.zone.Id, err, zoneTracker)
 		}
 
-		d.recordWorkerError(change.zone.Id, err, zoneTracker)
 		resultChannel <- err
 	}
 
 	d.logger.Debug("change worker finished")
+}
+
+func (d *StackitDNSProvider) executeChangeTask(ctx context.Context, change changeTask) error {
+	switch change.action {
+	case CREATE:
+		return d.createRRSet(ctx, change.change, change.zone)
+	case UPDATE:
+		return d.updateRRSet(ctx, change.change, change.zone)
+	case DELETE:
+		return d.deleteRRSet(ctx, change.change, change.zone)
+	default:
+		return fmt.Errorf("unknown action %s", change.action)
+	}
 }
 
 func (d *StackitDNSProvider) recordWorkerError(
@@ -317,7 +424,7 @@ func (d *StackitDNSProvider) recordWorkerError(
 	err error,
 	zoneTracker *zoneAbortTracker,
 ) {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) {
 		return
 	}
 
@@ -325,7 +432,7 @@ func (d *StackitDNSProvider) recordWorkerError(
 	case scopeZone:
 		if zoneTracker.abort(zoneID) {
 			d.logger.Error(
-				"zone error encountered during batch processing, skipping remaining tasks for zone",
+				"zone error encountered during batch processing, skipping remaining creations for zone",
 				zap.String("zoneId", zoneID),
 				zap.Error(err),
 			)
@@ -337,6 +444,7 @@ func (d *StackitDNSProvider) recordWorkerError(
 			zap.Error(err),
 		)
 	case scopeGlobal:
+		// Handled by collectBatchResults via globalCancel.
 	}
 }
 
@@ -361,8 +469,6 @@ func (d *StackitDNSProvider) createRRSet(
 
 	_, err := d.apiClient.DefaultAPI.CreateRecordSet(ctx, d.projectId, resultZone.Id).CreateRecordSetPayload(rrSetPayload).Execute()
 	if err != nil {
-		d.logger.Error("error creating record set", zap.Error(err))
-
 		return err
 	}
 
@@ -397,8 +503,6 @@ func (d *StackitDNSProvider) updateRRSet(
 
 	_, err = d.apiClient.DefaultAPI.PartialUpdateRecordSet(ctx, d.projectId, resultZone.Id, resultRRSet.Id).PartialUpdateRecordSetPayload(rrSet).Execute()
 	if err != nil {
-		d.logger.Error("error updating record set", zap.Error(err))
-
 		return err
 	}
 
@@ -431,8 +535,6 @@ func (d *StackitDNSProvider) deleteRRSet(
 
 	_, err = d.apiClient.DefaultAPI.DeleteRecordSet(ctx, d.projectId, resultZone.Id, resultRRSet.Id).Execute()
 	if err != nil {
-		d.logger.Error("error deleting record set", zap.Error(err))
-
 		return err
 	}
 

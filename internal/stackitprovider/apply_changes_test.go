@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -428,6 +430,9 @@ func TestClassifyError(t *testing.T) {
 		{"429 Too Many Requests is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusTooManyRequests}, scopeGlobal},
 		{"500 Internal Server Error is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusInternalServerError}, scopeGlobal},
 		{"503 Service Unavailable is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusServiceUnavailable}, scopeGlobal},
+		{"context.DeadlineExceeded is global-scoped", context.DeadlineExceeded, scopeGlobal},
+		{"url.Error is global-scoped", &url.Error{Op: "Post", URL: "https://dns.api.stackit.cloud", Err: errors.New("connection refused")}, scopeGlobal},
+		{"net.Error is global-scoped", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("i/o timeout")}, scopeGlobal},
 		{"Non-OpenAPI error is record-scoped", errors.New("record not found on record sets"), scopeRecord},
 	}
 
@@ -683,6 +688,192 @@ func TestDeleteAndUpdateRecordLevelIsolation(t *testing.T) {
 	assert.ErrorContains(t, err, "record not found on record sets")
 	assert.Equal(t, 1, int(deleteSuccessCount.Load()), "expected valid delete to succeed despite missing record in same batch")
 	assert.Equal(t, 1, int(updateSuccessCount.Load()), "expected valid update to succeed despite missing record in same batch")
+}
+
+func TestFailedTXTCreateSkipsDependentTargetCreate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+	validRRSetResponse := getValidResponseRRSetAllBytes(t)
+
+	var mu sync.Mutex
+	var createdRecords []string
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var payload stackitdnsclient.CreateRecordSetPayload
+		err := json.NewDecoder(r.Body).Decode(&payload)
+		assert.NoError(t, err)
+
+		// Fail TXT creation for "a-foo.test.com." with 409 Conflict
+		if payload.Type == "TXT" && payload.Name == "a-foo.test.com." {
+			w.WriteHeader(http.StatusConflict)
+			w.Write([]byte(`{"message": "rrset already exists"}`))
+
+			return
+		}
+
+		mu.Lock()
+		createdRecords = append(createdRecords, fmt.Sprintf("%s:%s", payload.Type, payload.Name))
+		mu.Unlock()
+
+		w.WriteHeader(http.StatusAccepted)
+		w.Write(validRRSetResponse)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	changes := &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			// Ownership TXT for foo.test.com (with external-dns OwnedRecordLabelKey) -> fails with 409
+			{
+				DNSName:    "a-foo.test.com",
+				Targets:    endpoint.Targets{"heritage=external-dns,external-dns/owner=default"},
+				RecordType: "TXT",
+				Labels:     endpoint.Labels{endpoint.OwnedRecordLabelKey: "foo.test.com"},
+			},
+			// Target A record for foo.test.com -> must be skipped because its TXT failed
+			{
+				DNSName:    "foo.test.com",
+				Targets:    endpoint.Targets{"1.2.3.4"},
+				RecordType: "A",
+			},
+			// Ownership TXT and A record for healthy bar.test.com -> both must succeed
+			{
+				DNSName:    "a-bar.test.com",
+				Targets:    endpoint.Targets{"heritage=external-dns,external-dns/owner=default"},
+				RecordType: "TXT",
+				Labels:     endpoint.Labels{endpoint.OwnedRecordLabelKey: "bar.test.com"},
+			},
+			{
+				DNSName:    "bar.test.com",
+				Targets:    endpoint.Targets{"1.2.3.5"},
+				RecordType: "A",
+			},
+		},
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.Error(t, err)
+	assert.Equal(t, []string{"TXT:a-bar.test.com.", "A:bar.test.com."}, createdRecords, "expected foo.test.com A record to be skipped when its ownership TXT creation failed")
+}
+
+//nolint:funlen // keeps full end-to-end test setup and assertions in one function
+func TestFailedTargetDeleteSkipsDependentTXTDelete(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+
+	var mu sync.Mutex
+	var deletedIDs []string
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		nameLike := r.URL.Query().Get("name[like]")
+		rrSets := stackitdnsclient.ListRecordSetsResponse{
+			ItemsPerPage: int32(20),
+			Message:      new("success"),
+			RrSets: []stackitdnsclient.RecordSet{
+				{Id: "id-a-" + nameLike, Name: nameLike, Type: "A", Ttl: int32(300), Records: []stackitdnsclient.Record{{Content: "1.2.3.4"}}},
+				{Id: "id-txt-" + nameLike, Name: nameLike, Type: "TXT", Ttl: int32(300), Records: []stackitdnsclient.Record{{Content: "heritage=external-dns"}}},
+			},
+			TotalItems: int32(2),
+			TotalPages: int32(1),
+		}
+		respBytes, err := json.Marshal(rrSets)
+		assert.NoError(t, err)
+		w.WriteHeader(http.StatusOK)
+		w.Write(respBytes)
+	})
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		rrSetID := r.URL.Path[len("/v1/projects/1234/zones/1234/rrsets/"):]
+
+		// Fail deleting the A record for foo.test.com. with 400 Bad Request
+		if rrSetID == "id-a-foo.test.com." {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"message": "cannot delete record"}`))
+
+			return
+		}
+
+		mu.Lock()
+		deletedIDs = append(deletedIDs, rrSetID)
+		mu.Unlock()
+
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	changes := &plan.Changes{
+		Delete: []*endpoint.Endpoint{
+			// Target A record for foo.test.com -> fails with 400
+			{
+				DNSName:    "foo.test.com",
+				Targets:    endpoint.Targets{"1.2.3.4"},
+				RecordType: "A",
+			},
+			// Ownership TXT for foo.test.com -> must NOT be deleted because its target A record failed to delete
+			{
+				DNSName:    "a-foo.test.com",
+				Targets:    endpoint.Targets{"heritage=external-dns"},
+				RecordType: "TXT",
+				Labels:     endpoint.Labels{endpoint.OwnedRecordLabelKey: "foo.test.com"},
+			},
+			// Healthy bar.test.com A + TXT -> both must be deleted
+			{
+				DNSName:    "bar.test.com",
+				Targets:    endpoint.Targets{"1.2.3.5"},
+				RecordType: "A",
+			},
+			{
+				DNSName:    "a-bar.test.com",
+				Targets:    endpoint.Targets{"heritage=external-dns"},
+				RecordType: "TXT",
+				Labels:     endpoint.Labels{endpoint.OwnedRecordLabelKey: "bar.test.com"},
+			},
+		},
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.Error(t, err)
+	assert.Equal(t, []string{"id-a-bar.test.com.", "id-txt-a-bar.test.com."}, deletedIDs, "expected foo.test.com TXT record deletion to be skipped when its A record deletion failed")
+}
+
+func TestJoinCappedErrors(t *testing.T) {
+	t.Parallel()
+
+	assert.NoError(t, joinCappedErrors(nil))
+
+	errs := make([]error, 0, 15)
+	for i := 1; i <= 15; i++ {
+		errs = append(errs, fmt.Errorf("err-%d", i))
+	}
+
+	joined := joinCappedErrors(errs)
+	assert.Error(t, joined)
+	assert.ErrorContains(t, joined, "err-1")
+	assert.ErrorContains(t, joined, "err-10")
+	assert.NotContains(t, joined.Error(), "err-11")
+	assert.ErrorContains(t, joined, "... and 5 more errors")
 }
 
 // setUpCommonEndpoints for all change types.
