@@ -173,10 +173,11 @@ func TestGetLogFields(t *testing.T) {
 		zap.String("content", "192.0.2.1,192.0.2.2"),
 		zap.String("type", "A"),
 		zap.String("action", "create"),
-		zap.String("id", "123"),
+		zap.String("zone", "test.com"),
+		zap.String("zoneId", "123"),
 	}
 
-	got := getLogFields(change, "create", "123")
+	got := getLogFields(change, "create", &stackitdnsclient.Zone{Id: "123", DnsName: "test.com"})
 
 	if !reflect.DeepEqual(got, expected) {
 		t.Errorf("getLogFields() = %v, want %v", got, expected)
