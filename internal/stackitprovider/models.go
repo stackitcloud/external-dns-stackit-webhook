@@ -20,7 +20,7 @@ type ErrorMessage struct {
 type changeTask struct {
 	change *endpoint.Endpoint
 	action string
-	zone   stackitdnsclient.Zone
+	zone   *stackitdnsclient.Zone
 }
 
 // endpointError is a list of endpoints and an error to pass to workers.

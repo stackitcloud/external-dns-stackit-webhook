@@ -284,15 +284,15 @@ func TestPerZoneIsolationOnQuotaExceeded(t *testing.T) {
 	assert.NoError(t, err)
 	stackitDnsProvider.workers = 4
 
-	endpoints := make([]*endpoint.Endpoint, 0, 20)
-	for i := 0; i < 10; i++ {
+	endpoints := make([]*endpoint.Endpoint, 0, 100)
+	for i := 0; i < 50; i++ {
 		endpoints = append(endpoints, &endpoint.Endpoint{
 			DNSName:    fmt.Sprintf("sub%d.test.com", i),
 			Targets:    endpoint.Targets{"1.2.3.4"},
 			RecordType: "A",
 		})
 	}
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 50; i++ {
 		endpoints = append(endpoints, &endpoint.Endpoint{
 			DNSName:    fmt.Sprintf("sub%d.test2.com", i),
 			Targets:    endpoint.Targets{"5.6.7.8"},
@@ -307,10 +307,10 @@ func TestPerZoneIsolationOnQuotaExceeded(t *testing.T) {
 	err = stackitDnsProvider.ApplyChanges(ctx, changes)
 	assert.Error(t, err)
 
-	// Zone 1234 should have aborted early (fewer than 10 requests with 4 workers)
-	assert.Less(t, int(zone1234Requests.Load()), 10, "expected zone 1234 to abort remaining tasks after quota error")
-	// Zone 5678 should have processed all 10 records despite Zone 1234 failing
-	assert.Equal(t, 10, int(zone5678Requests.Load()), "expected healthy zone 5678 to process all records")
+	// Zone 1234 should have aborted early (fewer than 50 requests with 4 workers)
+	assert.Less(t, int(zone1234Requests.Load()), 50, "expected zone 1234 to abort remaining tasks after quota error")
+	// Zone 5678 should have processed all 50 records despite Zone 1234 failing
+	assert.Equal(t, 50, int(zone5678Requests.Load()), "expected healthy zone 5678 to process all records")
 }
 
 func TestRecordLevelErrorsDoNotStopHealthyRecords(t *testing.T) {
@@ -454,7 +454,7 @@ func setupPhaseOrderServer(t *testing.T, recordOp func(string)) *httptest.Server
 	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
-			nameLike := r.URL.Query().Get("nameLike")
+			nameLike := r.URL.Query().Get("name[like]")
 			rrSets := stackitdnsclient.ListRecordSetsResponse{
 				ItemsPerPage: int32(20),
 				Message:      new("success"),
@@ -632,7 +632,7 @@ func TestDeleteAndUpdateRecordLevelIsolation(t *testing.T) {
 
 	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		nameLike := r.URL.Query().Get("nameLike")
+		nameLike := r.URL.Query().Get("name[like]")
 
 		// Simulate "missing.test.com." not existing in STACKIT DNS
 		if nameLike == "missing.test.com." {

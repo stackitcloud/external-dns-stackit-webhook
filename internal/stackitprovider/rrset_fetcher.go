@@ -71,7 +71,7 @@ func (r *rrSetFetcher) fetchRecords(
 func (r *rrSetFetcher) getRRSetForUpdateDeletion(
 	ctx context.Context,
 	change *endpoint.Endpoint,
-	zone stackitdnsclient.Zone,
+	zone *stackitdnsclient.Zone,
 ) (*stackitdnsclient.RecordSet, error) {
 	domainRRSets, err := r.fetchRecords(ctx, zone.Id, &change.DNSName)
 	if err != nil {

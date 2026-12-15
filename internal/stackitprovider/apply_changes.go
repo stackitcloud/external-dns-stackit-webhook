@@ -29,11 +29,6 @@ const (
 	scopeGlobal
 )
 
-type taskResult struct {
-	zoneID string
-	err    error
-}
-
 // zoneAbortTracker tracks zones that have encountered a zone-level error (such as quota exhaustion).
 type zoneAbortTracker struct {
 	mu      sync.RWMutex
@@ -46,11 +41,17 @@ func newZoneAbortTracker() *zoneAbortTracker {
 	}
 }
 
-func (t *zoneAbortTracker) abort(zoneID string) {
+func (t *zoneAbortTracker) abort(zoneID string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if t.aborted[zoneID] {
+		return false
+	}
+
 	t.aborted[zoneID] = true
+
+	return true
 }
 
 func (t *zoneAbortTracker) isAborted(zoneID string) bool {
@@ -177,7 +178,7 @@ func (d *StackitDNSProvider) buildRRSetTasks(
 		tasks = append(tasks, changeTask{
 			action: action,
 			change: change,
-			zone:   *resultZone,
+			zone:   resultZone,
 		})
 	}
 
@@ -193,7 +194,7 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 	zoneTracker *zoneAbortTracker,
 ) (error, bool) {
 	workerChannel := make(chan changeTask, len(tasks))
-	resultChannel := make(chan taskResult, len(tasks))
+	resultChannel := make(chan error, len(tasks))
 
 	var wg sync.WaitGroup
 	for i := 0; i < d.workers; i++ {
@@ -201,12 +202,12 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 		go d.changeWorker(ctx, workerChannel, resultChannel, zoneTracker, &wg)
 	}
 
-	for _, task := range tasks {
-		workerChannel <- task
+	for i := range tasks {
+		workerChannel <- tasks[i]
 	}
 	close(workerChannel)
 
-	errs, globalAborted := d.collectBatchResults(len(tasks), resultChannel, zoneTracker, globalCancel)
+	errs, globalAborted := d.collectBatchResults(len(tasks), resultChannel, globalCancel)
 
 	wg.Wait()
 
@@ -215,47 +216,42 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 
 func (d *StackitDNSProvider) collectBatchResults(
 	taskCount int,
-	resultChannel <-chan taskResult,
-	zoneTracker *zoneAbortTracker,
+	resultChannel <-chan error,
 	globalCancel context.CancelFunc,
 ) ([]error, bool) {
 	var errs []error
 	globalAborted := false
 
 	for i := 0; i < taskCount; i++ {
-		res := <-resultChannel
-		if res.err == nil || errors.Is(res.err, context.Canceled) {
+		err := <-resultChannel
+		if err == nil || errors.Is(err, context.Canceled) {
 			continue
 		}
 
-		errs = append(errs, res.err)
-
-		switch classifyError(res.err) {
-		case scopeGlobal:
-			if !globalAborted {
-				globalAborted = true
-				d.logger.Error("global error encountered during batch processing, canceling all remaining tasks", zap.Error(res.err))
-				globalCancel()
-			}
-		case scopeZone:
-			if !zoneTracker.isAborted(res.zoneID) {
-				zoneTracker.abort(res.zoneID)
-				d.logger.Error(
-					"zone error encountered during batch processing, skipping remaining tasks for zone",
-					zap.String("zoneId", res.zoneID),
-					zap.Error(res.err),
-				)
-			}
-		case scopeRecord:
-			d.logger.Warn(
-				"record error encountered during batch processing, continuing with remaining tasks",
-				zap.String("zoneId", res.zoneID),
-				zap.Error(res.err),
-			)
+		errs = append(errs, err)
+		if d.handleTaskError(err, globalCancel, globalAborted) {
+			globalAborted = true
 		}
 	}
 
 	return errs, globalAborted
+}
+
+func (d *StackitDNSProvider) handleTaskError(
+	err error,
+	globalCancel context.CancelFunc,
+	alreadyAborted bool,
+) bool {
+	if classifyError(err) == scopeGlobal {
+		if !alreadyAborted {
+			d.logger.Error("global error encountered during batch processing, canceling all remaining tasks", zap.Error(err))
+			globalCancel()
+		}
+
+		return true
+	}
+
+	return alreadyAborted
 }
 
 // classifyError determines whether an error affects only a single record, an entire zone, or the entire provider.
@@ -280,7 +276,7 @@ func classifyError(err error) errorScope {
 func (d *StackitDNSProvider) changeWorker(
 	ctx context.Context,
 	changes <-chan changeTask,
-	resultChannel chan<- taskResult,
+	resultChannel chan<- error,
 	zoneTracker *zoneAbortTracker,
 	wg *sync.WaitGroup,
 ) {
@@ -288,13 +284,13 @@ func (d *StackitDNSProvider) changeWorker(
 
 	for change := range changes {
 		if err := ctx.Err(); err != nil {
-			resultChannel <- taskResult{zoneID: change.zone.Id, err: err}
+			resultChannel <- err
 
 			continue
 		}
 
 		if change.action == CREATE && zoneTracker.isAborted(change.zone.Id) {
-			resultChannel <- taskResult{zoneID: change.zone.Id, err: context.Canceled}
+			resultChannel <- context.Canceled
 
 			continue
 		}
@@ -308,17 +304,47 @@ func (d *StackitDNSProvider) changeWorker(
 		case DELETE:
 			err = d.deleteRRSet(ctx, change.change, change.zone)
 		}
-		resultChannel <- taskResult{zoneID: change.zone.Id, err: err}
+
+		d.recordWorkerError(change.zone.Id, err, zoneTracker)
+		resultChannel <- err
 	}
 
 	d.logger.Debug("change worker finished")
+}
+
+func (d *StackitDNSProvider) recordWorkerError(
+	zoneID string,
+	err error,
+	zoneTracker *zoneAbortTracker,
+) {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+
+	switch classifyError(err) {
+	case scopeZone:
+		if zoneTracker.abort(zoneID) {
+			d.logger.Error(
+				"zone error encountered during batch processing, skipping remaining tasks for zone",
+				zap.String("zoneId", zoneID),
+				zap.Error(err),
+			)
+		}
+	case scopeRecord:
+		d.logger.Warn(
+			"record error encountered during batch processing, continuing with remaining tasks",
+			zap.String("zoneId", zoneID),
+			zap.Error(err),
+		)
+	case scopeGlobal:
+	}
 }
 
 // createRRSet creates a new record set in the stackitprovider for the given endpoint.
 func (d *StackitDNSProvider) createRRSet(
 	ctx context.Context,
 	change *endpoint.Endpoint,
-	resultZone stackitdnsclient.Zone,
+	resultZone *stackitdnsclient.Zone,
 ) error {
 	logFields := getLogFields(change, CREATE, resultZone.Id)
 	d.logger.Info("create record set", logFields...)
@@ -349,7 +375,7 @@ func (d *StackitDNSProvider) createRRSet(
 func (d *StackitDNSProvider) updateRRSet(
 	ctx context.Context,
 	change *endpoint.Endpoint,
-	resultZone stackitdnsclient.Zone,
+	resultZone *stackitdnsclient.Zone,
 ) error {
 	modifyChange(change)
 
@@ -385,7 +411,7 @@ func (d *StackitDNSProvider) updateRRSet(
 func (d *StackitDNSProvider) deleteRRSet(
 	ctx context.Context,
 	change *endpoint.Endpoint,
-	resultZone stackitdnsclient.Zone,
+	resultZone *stackitdnsclient.Zone,
 ) error {
 	modifyChange(change)
 
