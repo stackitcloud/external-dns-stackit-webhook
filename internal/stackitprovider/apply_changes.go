@@ -62,12 +62,13 @@ type changeBatch struct {
 
 // syncStats tracks atomic counters across all phases of an ApplyChanges execution.
 type syncStats struct {
-	planned           int
-	succeeded         atomic.Int64
-	failed            atomic.Int64
-	skippedDependency atomic.Int64
-	skippedZoneAbort  atomic.Int64
-	globalAborted     bool
+	planned            int
+	succeeded          atomic.Int64
+	failed             atomic.Int64
+	skippedDependency  atomic.Int64
+	skippedZoneAbort   atomic.Int64
+	skippedGlobalAbort atomic.Int64
+	globalAborted      bool
 }
 
 // zoneAbortTracker tracks zones that have encountered a zone-level error (such as quota exhaustion).
@@ -219,21 +220,20 @@ func (d *StackitDNSProvider) ApplyChanges(ctx context.Context, changes *plan.Cha
 		{phase: "create/other", endpoints: createOther, action: CREATE, skipIfFailedIn: failedCreates},
 	}
 
-	return d.executeBatches(ctx, batches, zones, totalPlanned)
+	return d.executeBatches(ctx, batches, zones, &syncStats{planned: totalPlanned})
 }
 
 func (d *StackitDNSProvider) executeBatches(
 	ctx context.Context,
 	batches []changeBatch,
 	zones []stackitdnsclient.Zone,
-	totalPlanned int,
+	stats *syncStats,
 ) error {
 	start := time.Now()
 	globalCtx, globalCancel := context.WithCancel(ctx)
 	defer globalCancel()
 
 	zoneTracker := newZoneAbortTracker()
-	stats := &syncStats{planned: totalPlanned}
 	defer d.logApplyChangesSummary(start, stats, zoneTracker)
 
 	var errs []error
@@ -266,13 +266,20 @@ func (d *StackitDNSProvider) executeBatches(
 		)
 
 		if globalAborted {
-			stats.globalAborted = true
+			stats.recordRemainingAsGlobalAbort(batches[i+1:])
 
 			break
 		}
 	}
 
 	return joinCappedErrors(errs)
+}
+
+func (s *syncStats) recordRemainingAsGlobalAbort(remaining []changeBatch) {
+	s.globalAborted = true
+	for i := range remaining {
+		s.skippedGlobalAbort.Add(int64(len(remaining[i].endpoints)))
+	}
 }
 
 func (d *StackitDNSProvider) logApplyChangesSummary(
@@ -282,11 +289,13 @@ func (d *StackitDNSProvider) logApplyChangesSummary(
 ) {
 	fields := []zap.Field{
 		zap.Duration("duration", time.Since(start)),
+		zap.Bool("dryRun", d.dryRun),
 		zap.Int("planned", stats.planned),
 		zap.Int64("succeeded", stats.succeeded.Load()),
 		zap.Int64("failed", stats.failed.Load()),
 		zap.Int64("skippedDependency", stats.skippedDependency.Load()),
 		zap.Int64("skippedZoneAbort", stats.skippedZoneAbort.Load()),
+		zap.Int64("skippedGlobalAbort", stats.skippedGlobalAbort.Load()),
 		zap.Strings("abortedZones", zoneTracker.list()),
 		zap.Bool("globalAbort", stats.globalAborted),
 	}
@@ -455,6 +464,8 @@ func (d *StackitDNSProvider) collectBatchResults(
 
 func (d *StackitDNSProvider) isSkippedTaskError(err error, skippedZoneTasks *int, stats *syncStats) bool {
 	if errors.Is(err, context.Canceled) {
+		stats.skippedGlobalAbort.Add(1)
+
 		return true
 	}
 
@@ -511,14 +522,7 @@ func errorFields(err error) []zap.Field {
 }
 
 func getTaskLogFields(change changeTask) []zap.Field {
-	return []zap.Field{
-		zap.String("record", change.change.DNSName),
-		zap.String("content", strings.Join(change.change.Targets, ",")),
-		zap.String("type", change.change.RecordType),
-		zap.String("action", change.action),
-		zap.String("zone", change.zone.DnsName),
-		zap.String("zoneId", change.zone.Id),
-	}
+	return getLogFields(change.change, change.action, change.zone)
 }
 
 // changeWorker listens for tasks on the workerChannel and executes the appropriate API call.
@@ -608,11 +612,11 @@ func (d *StackitDNSProvider) createRRSet(
 	change *endpoint.Endpoint,
 	resultZone *stackitdnsclient.Zone,
 ) error {
-	logFields := getLogFields(change, CREATE, resultZone.Id)
+	logFields := getTaskLogFields(changeTask{change: change, action: CREATE, zone: resultZone})
 	d.logger.Debug("create record set", logFields...)
 
 	if d.dryRun {
-		d.logger.Debug("dry run, skipping", logFields...)
+		d.logger.Info("dry run, skipping", logFields...)
 
 		return nil
 	}
@@ -644,11 +648,14 @@ func (d *StackitDNSProvider) updateRRSet(
 		return err
 	}
 
-	logFields := getLogFields(change, UPDATE, resultRRSet.Id)
+	logFields := append(
+		getTaskLogFields(changeTask{change: change, action: UPDATE, zone: resultZone}),
+		zap.String("recordSetId", resultRRSet.Id),
+	)
 	d.logger.Debug("update record set", logFields...)
 
 	if d.dryRun {
-		d.logger.Debug("dry run, skipping", logFields...)
+		d.logger.Info("dry run, skipping", logFields...)
 
 		return nil
 	}
@@ -678,11 +685,14 @@ func (d *StackitDNSProvider) deleteRRSet(
 		return err
 	}
 
-	logFields := getLogFields(change, DELETE, resultRRSet.Id)
+	logFields := append(
+		getTaskLogFields(changeTask{change: change, action: DELETE, zone: resultZone}),
+		zap.String("recordSetId", resultRRSet.Id),
+	)
 	d.logger.Debug("delete record set", logFields...)
 
 	if d.dryRun {
-		d.logger.Debug("dry run, skipping", logFields...)
+		d.logger.Info("dry run, skipping", logFields...)
 
 		return nil
 	}

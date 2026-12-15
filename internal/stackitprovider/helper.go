@@ -113,13 +113,14 @@ func getStackitPartialUpdateRecordSetPayload(change *endpoint.Endpoint) stackitd
 }
 
 // getLogFields returns a log.Fields object for a change.
-func getLogFields(change *endpoint.Endpoint, action string, id string) []zap.Field {
+func getLogFields(change *endpoint.Endpoint, action string, zone *stackitdnsclient.Zone) []zap.Field {
 	return []zap.Field{
 		zap.String("record", change.DNSName),
 		zap.String("content", strings.Join(change.Targets, ",")),
 		zap.String("type", change.RecordType),
 		zap.String("action", action),
-		zap.String("id", id),
+		zap.String("zone", zone.DnsName),
+		zap.String("zoneId", zone.Id),
 	}
 }
 

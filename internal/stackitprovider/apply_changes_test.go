@@ -876,6 +876,100 @@ func TestJoinCappedErrors(t *testing.T) {
 	assert.ErrorContains(t, joined, "... and 5 more errors")
 }
 
+//nolint:funlen // keeps full end-to-end test setup and counter invariant assertions in one function
+func TestSyncStatsCountersAddUpToPlanned(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validRRSetResponse := getValidResponseRRSetAllBytes(t)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	// Zone 1234 (test.com): first request succeeds, second returns 422 (zone abort),
+	//Zone 5678 (test2.com): returns 429 (global abort).
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var payload stackitdnsclient.CreateRecordSetPayload
+		err := json.NewDecoder(r.Body).Decode(&payload)
+		assert.NoError(t, err)
+
+		if payload.Name == "ok.test.com." {
+			w.WriteHeader(http.StatusAccepted)
+			w.Write(validRRSetResponse)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		w.Write([]byte(`{"message": "quota exceeded"}`))
+	})
+
+	mux.HandleFunc("/v1/projects/1234/zones/5678/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"message": "rate limit exceeded"}`))
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	zones := getValidZoneResponseAll().Zones
+	failedCreates := newFailedRecordTracker()
+
+	createTXTBatch := []*endpoint.Endpoint{
+		// 1. Unmatched zone -> failed (+1), marks foo.unmatched.org failed
+		{DNSName: "a-foo.unmatched.org", RecordType: "TXT", Targets: endpoint.Targets{"heritage=external-dns"}, Labels: endpoint.Labels{endpoint.OwnedRecordLabelKey: "foo.unmatched.org"}},
+		// 2. Succeeds -> succeeded (+1)
+		{DNSName: "ok.test.com", RecordType: "TXT", Targets: endpoint.Targets{"heritage=external-dns"}},
+		// 3. Fails with 422 -> failed (+1), aborts zone 1234
+		{DNSName: "quota1.test.com", RecordType: "TXT", Targets: endpoint.Targets{"heritage=external-dns"}},
+		// 4. Skipped due to zone 1234 abort -> skippedZoneAbort (+1)
+		{DNSName: "quota2.test.com", RecordType: "TXT", Targets: endpoint.Targets{"heritage=external-dns"}},
+	}
+
+	createOtherBatch := []*endpoint.Endpoint{
+		// 5. Skipped due to prerequisite TXT failure -> skippedDependency (+1)
+		{DNSName: "foo.unmatched.org", RecordType: "A", Targets: endpoint.Targets{"1.2.3.4"}},
+		// 6. Fails with 429 -> failed (+1), triggers global abort
+		{DNSName: "rate1.test2.com", RecordType: "A", Targets: endpoint.Targets{"5.6.7.8"}},
+		// 7. Canceled in-batch due to global abort -> skippedGlobalAbort (+1)
+		{DNSName: "rate2.test2.com", RecordType: "A", Targets: endpoint.Targets{"5.6.7.8"}},
+	}
+
+	trailingBatch := []*endpoint.Endpoint{
+		// 8 & 9. Never started because prior batch triggered global abort -> skippedGlobalAbort (+2)
+		{DNSName: "never1.test.com", RecordType: "A", Targets: endpoint.Targets{"1.2.3.4"}},
+		{DNSName: "never2.test.com", RecordType: "A", Targets: endpoint.Targets{"1.2.3.4"}},
+	}
+
+	batches := []changeBatch{
+		{phase: "create/txt", endpoints: createTXTBatch, action: CREATE, recordFailuresTo: failedCreates},
+		{phase: "create/other", endpoints: createOtherBatch, action: CREATE, skipIfFailedIn: failedCreates},
+		{phase: "trailing", endpoints: trailingBatch, action: CREATE},
+	}
+
+	totalPlanned := len(createTXTBatch) + len(createOtherBatch) + len(trailingBatch)
+	stats := &syncStats{planned: totalPlanned}
+
+	err = stackitDnsProvider.executeBatches(ctx, batches, zones, stats)
+	assert.Error(t, err)
+
+	assert.Equal(t, int64(1), stats.succeeded.Load(), "succeeded count mismatch")
+	assert.Equal(t, int64(3), stats.failed.Load(), "failed count mismatch")
+	assert.Equal(t, int64(1), stats.skippedDependency.Load(), "skippedDependency count mismatch")
+	assert.Equal(t, int64(1), stats.skippedZoneAbort.Load(), "skippedZoneAbort count mismatch")
+	assert.Equal(t, int64(3), stats.skippedGlobalAbort.Load(), "skippedGlobalAbort count mismatch")
+
+	accountedTotal := stats.succeeded.Load() +
+		stats.failed.Load() +
+		stats.skippedDependency.Load() +
+		stats.skippedZoneAbort.Load() +
+		stats.skippedGlobalAbort.Load()
+	assert.Equal(t, int64(stats.planned), accountedTotal, "expected sum of all counters to equal planned")
+}
+
 // setUpCommonEndpoints for all change types.
 func setUpCommonEndpoints(mux *http.ServeMux, responseZone []byte, responseZoneCode int) {
 	mux.HandleFunc("/v1/projects/1234/zones", func(w http.ResponseWriter, r *http.Request) {
