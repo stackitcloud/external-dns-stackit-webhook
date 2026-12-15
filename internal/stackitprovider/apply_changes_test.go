@@ -3,12 +3,15 @@ package stackitprovider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/stackitcloud/stackit-sdk-go/core/oapierror"
 	stackitdnsclient "github.com/stackitcloud/stackit-sdk-go/services/dns/v1api"
 	"github.com/stretchr/testify/assert"
 	"sigs.k8s.io/external-dns/endpoint"
@@ -279,6 +282,7 @@ func TestPerZoneIsolationOnQuotaExceeded(t *testing.T) {
 
 	stackitDnsProvider, err := getDefaultTestProvider(server)
 	assert.NoError(t, err)
+	stackitDnsProvider.workers = 4
 
 	endpoints := make([]*endpoint.Endpoint, 0, 20)
 	for i := 0; i < 10; i++ {
@@ -303,8 +307,8 @@ func TestPerZoneIsolationOnQuotaExceeded(t *testing.T) {
 	err = stackitDnsProvider.ApplyChanges(ctx, changes)
 	assert.Error(t, err)
 
-	// Zone 1234 should have aborted after the first 422 error (with 1 worker in getDefaultTestProvider)
-	assert.Equal(t, 1, int(zone1234Requests.Load()), "expected zone 1234 to abort after first quota error")
+	// Zone 1234 should have aborted early (fewer than 10 requests with 4 workers)
+	assert.Less(t, int(zone1234Requests.Load()), 10, "expected zone 1234 to abort remaining tasks after quota error")
 	// Zone 5678 should have processed all 10 records despite Zone 1234 failing
 	assert.Equal(t, 10, int(zone5678Requests.Load()), "expected healthy zone 5678 to process all records")
 }
@@ -405,6 +409,280 @@ func TestGlobalErrorCancelsAllZonesAndBatches(t *testing.T) {
 	err = stackitDnsProvider.ApplyChanges(ctx, changes)
 	assert.Error(t, err)
 	assert.Equal(t, 1, int(totalRequests.Load()), "expected global 429 error to abort remaining tasks and subsequent batches across all zones")
+}
+
+func TestClassifyError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		err      error
+		expected errorScope
+	}{
+		{"400 Bad Request is record-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusBadRequest}, scopeRecord},
+		{"404 Not Found is record-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusNotFound}, scopeRecord},
+		{"409 Conflict is record-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusConflict}, scopeRecord},
+		{"422 Unprocessable Entity is zone-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusUnprocessableEntity}, scopeZone},
+		{"401 Unauthorized is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusUnauthorized}, scopeGlobal},
+		{"403 Forbidden is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusForbidden}, scopeGlobal},
+		{"429 Too Many Requests is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusTooManyRequests}, scopeGlobal},
+		{"500 Internal Server Error is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusInternalServerError}, scopeGlobal},
+		{"503 Service Unavailable is global-scoped", &oapierror.GenericOpenAPIError{StatusCode: http.StatusServiceUnavailable}, scopeGlobal},
+		{"Non-OpenAPI error is record-scoped", errors.New("record not found on record sets"), scopeRecord},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.expected, classifyError(tt.err))
+		})
+	}
+}
+
+func setupPhaseOrderServer(t *testing.T, recordOp func(string)) *httptest.Server {
+	t.Helper()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+	validRRSetResponse := getValidResponseRRSetAllBytes(t)
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			nameLike := r.URL.Query().Get("nameLike")
+			rrSets := stackitdnsclient.ListRecordSetsResponse{
+				ItemsPerPage: int32(20),
+				Message:      new("success"),
+				RrSets: []stackitdnsclient.RecordSet{
+					{Id: "id-a-" + nameLike, Name: nameLike, Type: "A", Ttl: int32(300), Records: []stackitdnsclient.Record{{Content: "1.2.3.4"}}},
+					{Id: "id-txt-" + nameLike, Name: nameLike, Type: "TXT", Ttl: int32(300), Records: []stackitdnsclient.Record{{Content: "heritage=external-dns"}}},
+				},
+				TotalItems: int32(2),
+				TotalPages: int32(1),
+			}
+			respBytes, err := json.Marshal(rrSets)
+			assert.NoError(t, err)
+			w.WriteHeader(http.StatusOK)
+			w.Write(respBytes)
+
+			return
+		}
+
+		if r.Method == http.MethodPost {
+			var payload stackitdnsclient.CreateRecordSetPayload
+			err := json.NewDecoder(r.Body).Decode(&payload)
+			assert.NoError(t, err)
+			recordOp(fmt.Sprintf("CREATE:%s:%s", payload.Type, payload.Name))
+			w.WriteHeader(http.StatusAccepted)
+			w.Write(validRRSetResponse)
+		}
+	})
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		rrSetID := r.URL.Path[len("/v1/projects/1234/zones/1234/rrsets/"):]
+		switch r.Method {
+		case http.MethodDelete:
+			recordOp("DELETE:" + rrSetID)
+			w.WriteHeader(http.StatusAccepted)
+		case http.MethodPatch:
+			recordOp("UPDATE:" + rrSetID)
+			w.WriteHeader(http.StatusAccepted)
+		}
+	})
+
+	return server
+}
+
+func TestPhaseExecutionOrder(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	var recordedOps []string
+
+	server := setupPhaseOrderServer(t, func(op string) {
+		mu.Lock()
+		defer mu.Unlock()
+		recordedOps = append(recordedOps, op)
+	})
+	defer server.Close()
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	changes := &plan.Changes{
+		Delete: []*endpoint.Endpoint{
+			{DNSName: "del.test.com", Targets: endpoint.Targets{"heritage=external-dns"}, RecordType: "TXT"},
+			{DNSName: "del.test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+		},
+		UpdateNew: []*endpoint.Endpoint{
+			{DNSName: "upd.test.com", Targets: endpoint.Targets{"1.2.3.5"}, RecordType: "A"},
+			{DNSName: "upd.test.com", Targets: endpoint.Targets{"heritage=external-dns"}, RecordType: "TXT"},
+		},
+		Create: []*endpoint.Endpoint{
+			{DNSName: "add.test.com", Targets: endpoint.Targets{"1.2.3.6"}, RecordType: "A"},
+			{DNSName: "add.test.com", Targets: endpoint.Targets{"heritage=external-dns"}, RecordType: "TXT"},
+		},
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.NoError(t, err)
+
+	expectedOrder := []string{
+		"DELETE:id-a-del.test.com.",
+		"DELETE:id-txt-del.test.com.",
+		"UPDATE:id-txt-upd.test.com.",
+		"UPDATE:id-a-upd.test.com.",
+		"CREATE:TXT:add.test.com.",
+		"CREATE:A:add.test.com.",
+	}
+	assert.Equal(t, expectedOrder, recordedOps)
+}
+
+func TestEmptyChangesNoOp(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var zoneRequests atomic.Int32
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	mux.HandleFunc("/v1/projects/1234/zones", func(w http.ResponseWriter, r *http.Request) {
+		zoneRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	err = stackitDnsProvider.ApplyChanges(ctx, &plan.Changes{})
+	assert.NoError(t, err)
+	assert.Equal(t, 0, int(zoneRequests.Load()), "expected no API requests when changes are empty")
+}
+
+func TestDryRunSkipsMutations(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+
+	var mutationRequests atomic.Int32
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			getRrsetsResponseRecordsNonPaged(t, w, "test.com.", "1.2.3.4", "1234")
+
+			return
+		}
+		mutationRequests.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets/1234", func(w http.ResponseWriter, r *http.Request) {
+		mutationRequests.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+	stackitDnsProvider.dryRun = true
+
+	changes := &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			{DNSName: "new.test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+		},
+		UpdateNew: []*endpoint.Endpoint{
+			{DNSName: "test.com", Targets: endpoint.Targets{"1.2.3.5"}, RecordType: "A"},
+		},
+		Delete: []*endpoint.Endpoint{
+			{DNSName: "test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+		},
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.NoError(t, err)
+	assert.Equal(t, 0, int(mutationRequests.Load()), "expected zero POST/PATCH/DELETE requests in dry-run mode")
+}
+
+func TestDeleteAndUpdateRecordLevelIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	validZoneResponse := getValidResponseZoneAllBytes(t)
+
+	var deleteSuccessCount atomic.Int32
+	var updateSuccessCount atomic.Int32
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	setUpCommonEndpoints(mux, validZoneResponse, http.StatusOK)
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		nameLike := r.URL.Query().Get("nameLike")
+
+		// Simulate "missing.test.com." not existing in STACKIT DNS
+		if nameLike == "missing.test.com." {
+			emptyResp, err := json.Marshal(stackitdnsclient.ListRecordSetsResponse{
+				ItemsPerPage: int32(20),
+				Message:      new("success"),
+				RrSets:       []stackitdnsclient.RecordSet{},
+				TotalItems:   int32(0),
+				TotalPages:   int32(1),
+			})
+			assert.NoError(t, err)
+			w.WriteHeader(http.StatusOK)
+			w.Write(emptyResp)
+
+			return
+		}
+
+		getRrsetsResponseRecordsNonPaged(t, w, nameLike, "1.2.3.4", "id-"+nameLike)
+	})
+
+	mux.HandleFunc("/v1/projects/1234/zones/1234/rrsets/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			deleteSuccessCount.Add(1)
+		}
+		if r.Method == http.MethodPatch {
+			updateSuccessCount.Add(1)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	stackitDnsProvider, err := getDefaultTestProvider(server)
+	assert.NoError(t, err)
+
+	changes := &plan.Changes{
+		Delete: []*endpoint.Endpoint{
+			{DNSName: "missing.test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+			{DNSName: "valid-del.test.com", Targets: endpoint.Targets{"1.2.3.4"}, RecordType: "A"},
+		},
+		UpdateNew: []*endpoint.Endpoint{
+			{DNSName: "missing.test.com", Targets: endpoint.Targets{"1.2.3.5"}, RecordType: "A"},
+			{DNSName: "valid-upd.test.com", Targets: endpoint.Targets{"1.2.3.5"}, RecordType: "A"},
+		},
+	}
+
+	err = stackitDnsProvider.ApplyChanges(ctx, changes)
+	assert.Error(t, err)
+	assert.ErrorContains(t, err, "record not found on record sets")
+	assert.Equal(t, 1, int(deleteSuccessCount.Load()), "expected valid delete to succeed despite missing record in same batch")
+	assert.Equal(t, 1, int(updateSuccessCount.Load()), "expected valid update to succeed despite missing record in same batch")
 }
 
 // setUpCommonEndpoints for all change types.

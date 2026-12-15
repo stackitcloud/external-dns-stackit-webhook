@@ -293,7 +293,7 @@ func (d *StackitDNSProvider) changeWorker(
 			continue
 		}
 
-		if zoneTracker.isAborted(change.zone.Id) {
+		if change.action == CREATE && zoneTracker.isAborted(change.zone.Id) {
 			resultChannel <- taskResult{zoneID: change.zone.Id, err: context.Canceled}
 
 			continue
