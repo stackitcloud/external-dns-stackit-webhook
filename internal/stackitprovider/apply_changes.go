@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 
@@ -115,14 +114,18 @@ func (t *failedRecordTracker) isFailed(ep *endpoint.Endpoint) bool {
 	return t.failed[name]
 }
 
+// resolveOwnedRecordName returns the normalized (lowercase, no trailing dot) DNS name
+// of the target record owned by ep. For TXT registry records, external-dns populates
+// the "ownedRecord" label; if absent, it falls back to ep.DNSName (which matches
+// directly when TXT and target records share a name, or acts as a standalone key).
 func resolveOwnedRecordName(ep *endpoint.Endpoint) string {
 	if ep.Labels != nil {
 		if owned, ok := ep.Labels[endpoint.OwnedRecordLabelKey]; ok && owned != "" {
-			return strings.TrimSuffix(owned, ".")
+			return strings.ToLower(strings.TrimSuffix(owned, "."))
 		}
 	}
 
-	return strings.TrimSuffix(ep.DNSName, ".")
+	return strings.ToLower(strings.TrimSuffix(ep.DNSName, "."))
 }
 
 // ApplyChanges applies a given set of DNS changes to the STACKIT DNS API.
@@ -150,6 +153,9 @@ func (d *StackitDNSProvider) ApplyChanges(ctx context.Context, changes *plan.Cha
 	failedDeletes := newFailedRecordTracker()
 	failedCreates := newFailedRecordTracker()
 
+	// Updates do not track cross-phase dependencies because both the TXT ownership
+	// record and the target record already exist in DNS; a failed update leaves the
+	// existing ownership pairing intact for the next sync loop.
 	batches := []changeBatch{
 		{endpoints: deleteOther, action: DELETE, recordFailuresTo: failedDeletes},
 		{endpoints: deleteTXT, action: DELETE, skipIfFailedIn: failedDeletes},
@@ -281,7 +287,7 @@ func (d *StackitDNSProvider) handleRRSetWithWorkers(
 	workerChannel := make(chan changeTask, len(tasks))
 	resultChannel := make(chan error, len(tasks))
 
-	workerCount := min(d.workers, len(tasks))
+	workerCount := max(1, min(d.workers, len(tasks)))
 	var wg sync.WaitGroup
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
@@ -330,7 +336,7 @@ func (d *StackitDNSProvider) collectBatchResults(
 	}
 
 	if skippedZoneTasks > 0 {
-		d.logger.Debug("skipped tasks due to zone abort", zap.Int("skippedCount", skippedZoneTasks))
+		d.logger.Warn("skipped record creations due to zone abort", zap.Int("skippedCount", skippedZoneTasks))
 	}
 
 	return globalAborted, errs
@@ -342,11 +348,7 @@ func classifyError(err error) errorScope {
 		return scopeGlobal
 	}
 
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return scopeGlobal
-	}
-
+	// net.Error covers *url.Error as well as dial, DNS, and TLS transport errors.
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return scopeGlobal
@@ -397,7 +399,7 @@ func (d *StackitDNSProvider) changeWorker(
 		err := d.executeChangeTask(ctx, change)
 		if err != nil {
 			failureTracker.markFailed(change.change)
-			d.recordWorkerError(change.zone.Id, err, zoneTracker)
+			d.recordWorkerError(change, err, zoneTracker)
 		}
 
 		resultChannel <- err
@@ -420,7 +422,7 @@ func (d *StackitDNSProvider) executeChangeTask(ctx context.Context, change chang
 }
 
 func (d *StackitDNSProvider) recordWorkerError(
-	zoneID string,
+	change changeTask,
 	err error,
 	zoneTracker *zoneAbortTracker,
 ) {
@@ -428,20 +430,20 @@ func (d *StackitDNSProvider) recordWorkerError(
 		return
 	}
 
+	logFields := append(getLogFields(change.change, change.action, change.zone.Id), zap.Error(err))
+
 	switch classifyError(err) {
 	case scopeZone:
-		if zoneTracker.abort(zoneID) {
+		if zoneTracker.abort(change.zone.Id) {
 			d.logger.Error(
 				"zone error encountered during batch processing, skipping remaining creations for zone",
-				zap.String("zoneId", zoneID),
-				zap.Error(err),
+				logFields...,
 			)
 		}
 	case scopeRecord:
 		d.logger.Warn(
 			"record error encountered during batch processing, continuing with remaining tasks",
-			zap.String("zoneId", zoneID),
-			zap.Error(err),
+			logFields...,
 		)
 	case scopeGlobal:
 		// Handled by collectBatchResults via globalCancel.
