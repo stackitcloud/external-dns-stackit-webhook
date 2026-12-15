@@ -294,6 +294,136 @@ Use the same `ServiceAccount` (without the WIF annotation), `ClusterRole`, `Clus
               readOnly: true
 ```
 
+### Option C: Deploying with the Official ExternalDNS Helm Chart
+
+This repository does not ship its own Helm chart, but the webhook works out of the box with the official [ExternalDNS Helm chart](https://github.com/kubernetes-sigs/external-dns/tree/master/charts/external-dns) (`v1.0.0` listens on `127.0.0.1:8888` for the webhook API and `0.0.0.0:8080` for `/healthz` and `/metrics`, matching the chart defaults with no port overrides required).
+
+Add the official ExternalDNS Helm repository:
+
+```shell
+helm repo add external-dns https://kubernetes-sigs.github.io/external-dns/
+helm repo update
+```
+
+#### Helm Values — Workload Identity Federation on SKE (Recommended)
+
+Save as `values-wif.yaml`:
+
+```yaml
+policy: sync # set to upsert-only to prevent record deletion
+txtOwnerId: my-cluster # must be unique per cluster sharing a zone
+sources:
+  - service
+  - ingress
+
+serviceAccount:
+  annotations:
+    workload-identity.stackit.cloud/service-account-email: "<[EMAIL_REDACTED]>"
+
+provider:
+  name: webhook
+  webhook:
+    image:
+      repository: ghcr.io/stackitcloud/external-dns-stackit-webhook
+      tag: v1.0.0
+      pullPolicy: IfNotPresent
+    args:
+      - --project-id=c158c736-0300-4044-95c4-b7d404279b35 # your STACKIT project UUID
+      - --domain-filter=example.runs.onstackit.cloud # optional
+      - --auth-wif
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 65534
+      runAsGroup: 65534
+      capabilities:
+        drop:
+          - ALL
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
+```
+
+Install the chart:
+
+```shell
+helm upgrade --install external-dns external-dns/external-dns \
+  --namespace external-dns \
+  --create-namespace \
+  --values values-wif.yaml
+```
+
+#### Helm Values — Service Account Key
+
+Create the Secret first:
+
+```shell
+kubectl create namespace external-dns
+kubectl -n external-dns create secret generic external-dns-stackit-webhook \
+  --from-file=sa.json=/path/to/stackit-service-account-key.json
+```
+
+Save as `values-sa-key.yaml`:
+
+```yaml
+policy: sync # set to upsert-only to prevent record deletion
+txtOwnerId: my-cluster # must be unique per cluster sharing a zone
+sources:
+  - service
+  - ingress
+
+extraVolumes:
+  - name: stackit-sa-key
+    secret:
+      secretName: external-dns-stackit-webhook
+      items:
+        - key: sa.json
+          path: sa.json
+
+provider:
+  name: webhook
+  webhook:
+    image:
+      repository: ghcr.io/stackitcloud/external-dns-stackit-webhook
+      tag: v1.0.0
+      pullPolicy: IfNotPresent
+    args:
+      - --project-id=c158c736-0300-4044-95c4-b7d404279b35 # your STACKIT project UUID
+      - --domain-filter=example.runs.onstackit.cloud # optional
+      - --auth-key-path=/var/run/secrets/stackit/sa.json
+    extraVolumeMounts:
+      - name: stackit-sa-key
+        mountPath: /var/run/secrets/stackit
+        readOnly: true
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+      runAsUser: 65534
+      runAsGroup: 65534
+      capabilities:
+        drop:
+          - ALL
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
+```
+
+Install the chart:
+
+```shell
+helm upgrade --install external-dns external-dns/external-dns \
+  --namespace external-dns \
+  --values values-sa-key.yaml
+```
+
 ## Configuration
 
 The STACKIT webhook can be configured using CLI flags or equivalent uppercase environment variables (`-` replaced by `_`).
@@ -421,6 +551,8 @@ Update your `webhook` container port and liveness/readiness probes from `8888` t
               path: /healthz
               port: http-webhook
 ```
+
+*(If you previously used the `v0.x` workaround with the official ExternalDNS Helm chart — setting `API_PORT=8080` and `extraArgs.webhook-provider-url: http://localhost:8080` — remove both overrides when upgrading to `v1.0.0` so `API_PORT` does not collide with `METRICS_PORT=8080`. See [Option C: Deploying with the Official ExternalDNS Helm Chart](#option-c-deploying-with-the-official-externaldns-helm-chart).)*
 
 ### 6. Removed `/pprof` endpoints and sanitized HTTP error responses
 
