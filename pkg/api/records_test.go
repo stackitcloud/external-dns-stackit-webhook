@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -45,6 +46,7 @@ func TestWebhook_Records(t *testing.T) {
 		resp, err := app.Test(req)
 		assert.NoError(t, err)
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "application/external.dns.webhook+json;version=1", resp.Header.Get("Content-Type"))
 
 		var respRecords []*endpoint.Endpoint
 		err = json.NewDecoder(resp.Body).Decode(&respRecords)
@@ -52,7 +54,7 @@ func TestWebhook_Records(t *testing.T) {
 		assert.Equal(t, expectedRecords, respRecords)
 	})
 
-	t.Run("Provider returns no records", func(t *testing.T) {
+	t.Run("Provider returns sanitized error", func(t *testing.T) {
 		t.Parallel()
 
 		mockLogger := zap.NewNop()
@@ -60,12 +62,17 @@ func TestWebhook_Records(t *testing.T) {
 		mockMetricsCollector := getTestMockMetricsCollector(ctrl)
 
 		app := api.New(mockLogger, mockMetricsCollector, mockProvider)
-		mockProvider.EXPECT().Records(gomock.Any()).Return(nil, fmt.Errorf("error")).Times(1)
+		mockProvider.EXPECT().Records(gomock.Any()).Return(nil, fmt.Errorf("upstream sensitive token details")).Times(1)
 
 		reqErr := httptest.NewRequest(http.MethodGet, "/records", nil)
 
 		respErr, err := app.Test(reqErr)
 		assert.NoError(t, err)
 		assert.Equal(t, http.StatusInternalServerError, respErr.StatusCode)
+
+		bodyBytes, readErr := io.ReadAll(respErr.Body)
+		assert.NoError(t, readErr)
+		assert.Equal(t, "failed to get records", string(bodyBytes))
+		assert.NotContains(t, string(bodyBytes), "sensitive")
 	})
 }

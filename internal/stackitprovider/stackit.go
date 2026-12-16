@@ -1,6 +1,9 @@
 package stackitprovider
 
 import (
+	"fmt"
+	"strings"
+
 	stackitconfig "github.com/stackitcloud/stackit-sdk-go/core/config"
 	stackitdnsclient "github.com/stackitcloud/stackit-sdk-go/services/dns/v1api"
 	"go.uber.org/zap"
@@ -27,12 +30,25 @@ func NewStackitDNSProvider(
 	providerConfig *Config,
 	stackitConfig ...stackitconfig.ConfigurationOption,
 ) (*StackitDNSProvider, error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if providerConfig == nil {
+		return nil, fmt.Errorf("provider config is required")
+	}
+	if strings.TrimSpace(providerConfig.ProjectId) == "" {
+		return nil, fmt.Errorf("project id is required")
+	}
+	if providerConfig.Workers < 1 {
+		return nil, fmt.Errorf("workers must be at least 1, got %d", providerConfig.Workers)
+	}
+
 	apiClient, err := stackitdnsclient.NewAPIClient(stackitConfig...)
 	if err != nil {
 		return nil, err
 	}
 
-	provider := &StackitDNSProvider{
+	dnsProvider := &StackitDNSProvider{
 		apiClient:          apiClient,
 		domainFilter:       providerConfig.DomainFilter,
 		dryRun:             providerConfig.DryRun,
@@ -43,5 +59,5 @@ func NewStackitDNSProvider(
 		rrSetFetcherClient: newRRSetFetcher(apiClient, providerConfig.DomainFilter, providerConfig.ProjectId, logger),
 	}
 
-	return provider, nil
+	return dnsProvider, nil
 }

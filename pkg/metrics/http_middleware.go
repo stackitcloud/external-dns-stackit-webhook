@@ -95,7 +95,7 @@ func NewHttpApiMetrics() HttpApiMetrics {
 		}, []string{"method", "path", "status_code"}), //nolint:goconst // makes no sense to replace here
 		httpRequestContentLength: promauto.NewCounterVec(prometheus.CounterOpts{
 			Name: "http_requests_content_length_total",
-			Help: "The umber of bytes received in each http request",
+			Help: "The number of bytes received in each http request",
 		}, []string{"method", "path"}),
 		httpRequestResponseSize: promauto.NewCounterVec(prometheus.CounterOpts{
 			Name: "http_requests_response_size_total",

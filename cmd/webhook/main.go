@@ -1,10 +1,21 @@
 package main
 
-import "github.com/stackitcloud/external-dns-stackit-webhook/cmd/webhook/cmd"
+import (
+	"os"
+
+	"github.com/stackitcloud/external-dns-stackit-webhook/cmd/webhook/cmd"
+)
+
+var (
+	// Version is set at build time via ldflags.
+	Version = "dev"
+	// Gitsha is set at build time via ldflags.
+	Gitsha = "unknown"
+)
 
 func main() {
-	err := cmd.Execute()
-	if err != nil {
-		panic(err)
+	cmd.SetVersionInfo(Version, Gitsha)
+	if err := cmd.Execute(); err != nil {
+		os.Exit(1)
 	}
 }

@@ -10,29 +10,6 @@ import (
 	"sigs.k8s.io/external-dns/endpoint"
 )
 
-func TestAppendDotIfNotExists(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		s    string
-		want string
-	}{
-		{"No dot at end", "test", "test."},
-		{"Dot at end", "test.", "test."},
-	}
-	for _, tt := range tests {
-		tt := tt
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := appendDotIfNotExists(tt.s); got != tt.want {
-				t.Errorf("appendDotIfNotExists() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestModifyChange(t *testing.T) {
 	t.Parallel()
 
@@ -57,6 +34,40 @@ func TestModifyChange(t *testing.T) {
 	}
 	if endpointWithoutTTL.RecordTTL != 300 {
 		t.Errorf("modifyChange() did not set default RecordTTL = %v, want 300", endpointWithoutTTL.RecordTTL)
+	}
+}
+
+func TestModifyChangeTargetTrailingDots(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		recordType string
+		targets    endpoint.Targets
+		want       endpoint.Targets
+	}{
+		{"CNAME", endpoint.RecordTypeCNAME, endpoint.Targets{"foo.mydomain.com", "bar.mydomain.com."}, endpoint.Targets{"foo.mydomain.com.", "bar.mydomain.com."}},
+		{"MX", endpoint.RecordTypeMX, endpoint.Targets{"10 mail.mydomain.com"}, endpoint.Targets{"10 mail.mydomain.com."}},
+		{"SRV", endpoint.RecordTypeSRV, endpoint.Targets{"0 5 5060 sip.mydomain.com"}, endpoint.Targets{"0 5 5060 sip.mydomain.com."}},
+		{"NS", endpoint.RecordTypeNS, endpoint.Targets{"ns1.mydomain.com", "ns2.mydomain.com."}, endpoint.Targets{"ns1.mydomain.com.", "ns2.mydomain.com."}},
+		{"A", endpoint.RecordTypeA, endpoint.Targets{"1.2.3.4"}, endpoint.Targets{"1.2.3.4"}},
+		{"TXT", endpoint.RecordTypeTXT, endpoint.Targets{"\"heritage=external-dns\""}, endpoint.Targets{"\"heritage=external-dns\""}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ep := &endpoint.Endpoint{
+				DNSName:    "test.mydomain.com",
+				RecordType: tt.recordType,
+				Targets:    append(endpoint.Targets(nil), tt.targets...),
+			}
+			modifyChange(ep)
+			if !reflect.DeepEqual(ep.Targets, tt.want) {
+				t.Errorf("modifyChange() %s targets = %v, want %v", tt.recordType, ep.Targets, tt.want)
+			}
+		})
 	}
 }
 
@@ -96,6 +107,7 @@ func TestFindBestMatchingZone(t *testing.T) {
 
 	zones := []stackitdnsclient.Zone{
 		{DnsName: "foo.com"},
+		{DnsName: "sub.foo.com."},
 		{DnsName: "bar.com"},
 		{DnsName: "baz.com"},
 	}
@@ -107,6 +119,13 @@ func TestFindBestMatchingZone(t *testing.T) {
 		wantFound bool
 	}{
 		{"Matching Zone", "www.foo.com", &zones[0], true},
+		{"Matching Zone With Trailing Dot", "www.foo.com.", &zones[0], true},
+		{"Exact Zone Match", "foo.com.", &zones[0], true},
+		{"Longest Subzone Match", "app.sub.foo.com.", &zones[1], true},
+		{"Case Insensitive Match", "APP.FOO.COM.", &zones[0], true},
+		{"Rejects Partial Label Suffix", "notfoo.com.", nil, false},
+		{"Rejects Substring Inside Other Domain", "foo.com.attacker.org.", nil, false},
+		{"Empty Record Name", "", nil, false},
 		{"No Matching Zone", "www.test.com", nil, false},
 	}
 
@@ -139,6 +158,7 @@ func TestFindRRSet(t *testing.T) {
 		wantFound  bool
 	}{
 		{"Matching RRSet", "www.foo.com", "A", &rrSets[0], true},
+		{"Case-Insensitive Matching RRSet", "WWW.FOO.COM", "a", &rrSets[0], true},
 		{"No Matching RRSet", "www.test.com", "A", nil, false},
 	}
 

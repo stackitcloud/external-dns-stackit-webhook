@@ -44,17 +44,17 @@ func (m *MockApi) EXPECT() *MockApiMockRecorder {
 }
 
 // Listen mocks base method.
-func (m *MockApi) Listen(port string) error {
+func (m *MockApi) Listen(webhookAddr, exposedAddr string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Listen", port)
+	ret := m.ctrl.Call(m, "Listen", webhookAddr, exposedAddr)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // Listen indicates an expected call of Listen.
-func (mr *MockApiMockRecorder) Listen(port any) *gomock.Call {
+func (mr *MockApiMockRecorder) Listen(webhookAddr, exposedAddr any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Listen", reflect.TypeOf((*MockApi)(nil).Listen), port)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Listen", reflect.TypeOf((*MockApi)(nil).Listen), webhookAddr, exposedAddr)
 }
 
 // Test mocks base method.
@@ -75,6 +75,26 @@ func (mr *MockApiMockRecorder) Test(req any, msTimeout ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{req}, msTimeout...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Test", reflect.TypeOf((*MockApi)(nil).Test), varargs...)
+}
+
+// TestExposed mocks base method.
+func (m *MockApi) TestExposed(req *http.Request, msTimeout ...int) (*http.Response, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{req}
+	for _, a := range msTimeout {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "TestExposed", varargs...)
+	ret0, _ := ret[0].(*http.Response)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// TestExposed indicates an expected call of TestExposed.
+func (mr *MockApiMockRecorder) TestExposed(req any, msTimeout ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{req}, msTimeout...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TestExposed", reflect.TypeOf((*MockApi)(nil).TestExposed), varargs...)
 }
 
 // MockProvider is a mock of Provider interface.

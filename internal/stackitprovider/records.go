@@ -2,13 +2,12 @@ package stackitprovider
 
 import (
 	"context"
+	"sync"
 
 	stackitdnsclient "github.com/stackitcloud/stackit-sdk-go/services/dns/v1api"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/provider"
 )
-
-const txtRecord = "TXT"
 
 // Records returns resource records.
 func (d *StackitDNSProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
@@ -17,41 +16,85 @@ func (d *StackitDNSProvider) Records(ctx context.Context) ([]*endpoint.Endpoint,
 		return nil, err
 	}
 
-	var endpoints []*endpoint.Endpoint
+	if len(zones) == 0 {
+		return []*endpoint.Endpoint{}, nil
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	endpointsErrorChannel := make(chan endpointError, len(zones))
 	zoneIdsChannel := make(chan string, len(zones))
 
-	for i := 0; i < d.workers; i++ {
-		go d.fetchRecordsWorker(ctx, zoneIdsChannel, endpointsErrorChannel)
+	workerCount := min(d.workers, len(zones))
+	if workerCount < 1 {
+		workerCount = 1
+	}
+
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Add(1)
+		go d.fetchRecordsWorker(cancelCtx, zoneIdsChannel, endpointsErrorChannel, &wg)
 	}
 
 	for i := range zones {
-		zone := &zones[i]
-		zoneIdsChannel <- zone.Id
+		zoneIdsChannel <- zones[i].Id
 	}
-
-	for i := 0; i < len(zones); i++ {
-		endpointsErrorList := <-endpointsErrorChannel
-		if endpointsErrorList.err != nil {
-			close(zoneIdsChannel)
-
-			return nil, endpointsErrorList.err
-		}
-		endpoints = append(endpoints, endpointsErrorList.endpoints...)
-	}
-
 	close(zoneIdsChannel)
 
+	endpoints, firstErr := collectZoneResults(len(zones), endpointsErrorChannel, cancel)
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
 	return endpoints, nil
+}
+
+func collectZoneResults(
+	zoneCount int,
+	endpointsErrorChannel <-chan endpointError,
+	cancel context.CancelFunc,
+) ([]*endpoint.Endpoint, error) {
+	var (
+		endpoints []*endpoint.Endpoint
+		firstErr  error
+	)
+
+	for range zoneCount {
+		result := <-endpointsErrorChannel
+		if result.err != nil {
+			if firstErr == nil {
+				firstErr = result.err
+				cancel()
+			}
+
+			continue
+		}
+		if firstErr == nil {
+			endpoints = append(endpoints, result.endpoints...)
+		}
+	}
+
+	return endpoints, firstErr
 }
 
 // fetchRecordsWorker fetches all records from a given zone.
 func (d *StackitDNSProvider) fetchRecordsWorker(
 	ctx context.Context,
-	zoneIdChannel chan string,
+	zoneIdChannel <-chan string,
 	endpointsErrorChannel chan<- endpointError,
+	wg *sync.WaitGroup,
 ) {
+	defer wg.Done()
+
 	for zoneId := range zoneIdChannel {
+		if err := ctx.Err(); err != nil {
+			endpointsErrorChannel <- endpointError{err: err}
+
+			continue
+		}
 		d.processZoneRRSets(ctx, zoneId, endpointsErrorChannel)
 	}
 
@@ -64,7 +107,6 @@ func (d *StackitDNSProvider) processZoneRRSets(
 	zoneId string,
 	endpointsErrorChannel chan<- endpointError,
 ) {
-	var endpoints []*endpoint.Endpoint
 	rrSets, err := d.rrSetFetcherClient.fetchRecords(ctx, zoneId, nil)
 	if err != nil {
 		endpointsErrorChannel <- endpointError{
@@ -75,7 +117,7 @@ func (d *StackitDNSProvider) processZoneRRSets(
 		return
 	}
 
-	endpoints = d.collectEndPoints(rrSets)
+	endpoints := d.collectEndPoints(rrSets)
 	endpointsErrorChannel <- endpointError{
 		endpoints: endpoints,
 		err:       nil,
@@ -86,7 +128,7 @@ func (d *StackitDNSProvider) processZoneRRSets(
 func (d *StackitDNSProvider) collectEndPoints(
 	rrSets []stackitdnsclient.RecordSet,
 ) []*endpoint.Endpoint {
-	var endpoints []*endpoint.Endpoint
+	endpoints := make([]*endpoint.Endpoint, 0, len(rrSets))
 
 	for i := range rrSets {
 		r := &rrSets[i]
@@ -96,7 +138,7 @@ func (d *StackitDNSProvider) collectEndPoints(
 			continue
 		}
 
-		endpoints = append(endpoints, endpointsFromRecords(name, recordType, ttl, records)...)
+		endpoints = append(endpoints, endpointFromRecords(name, recordType, ttl, records))
 	}
 
 	return endpoints
@@ -110,19 +152,16 @@ func recordSetCoreFields(r *stackitdnsclient.RecordSet) (name string, recordType
 	return r.Name, string(r.Type), endpoint.TTL(r.Ttl), r.Records, true
 }
 
-func endpointsFromRecords(name, recordType string, ttl endpoint.TTL, records []stackitdnsclient.Record) []*endpoint.Endpoint {
-	endpoints := make([]*endpoint.Endpoint, 0, len(records))
+func endpointFromRecords(name, recordType string, ttl endpoint.TTL, records []stackitdnsclient.Record) *endpoint.Endpoint {
+	targets := make([]string, 0, len(records))
 
 	for i := range records {
-		rec := &records[i]
-
-		content := rec.Content
-		if recordType == txtRecord {
+		content := records[i].Content
+		if recordType == endpoint.RecordTypeTXT {
 			content = unformatTXTContent(content)
 		}
-
-		endpoints = append(endpoints, endpoint.NewEndpointWithTTL(name, recordType, ttl, content))
+		targets = append(targets, content)
 	}
 
-	return endpoints
+	return endpoint.NewEndpointWithTTL(name, recordType, ttl, targets...)
 }

@@ -49,6 +49,7 @@ func TestWebhook_AdjustEndpoints(t *testing.T) {
 		resp, err := app.Test(req)
 		assert.NoError(t, err)
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "application/external.dns.webhook+json;version=1", resp.Header.Get("Content-Type"))
 	})
 
 	t.Run("Test invalid data send by client", func(t *testing.T) {

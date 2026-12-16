@@ -42,6 +42,29 @@ func TestMetricsMiddleware(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
+func TestMetricsMiddlewareUnmatchedRoute(t *testing.T) {
+	t.Parallel()
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
+	metricsCollector := mockmetricscollector.NewMockHttpApiMetrics(mockCtrl)
+
+	metricsCollector.EXPECT().CollectRequest(http.MethodGet, "unmatched", http.StatusNotFound).Times(1)
+	metricsCollector.EXPECT().CollectTotalRequests().Times(1)
+	metricsCollector.EXPECT().Collect400TotalRequests().Times(1)
+	metricsCollector.EXPECT().CollectRequestResponseSize(http.MethodGet, "unmatched", gomock.Any()).Times(1)
+	metricsCollector.EXPECT().CollectRequestDuration(http.MethodGet, "unmatched", gomock.Any()).Times(1)
+
+	app := setupTestMetrics(metricsCollector)
+
+	req := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil)
+	resp, err := app.Test(req)
+
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
 func setupTestMetrics(collector metricscollector.HttpApiMetrics) *fiber.App {
 	app := fiber.New()
 	app.Use(api.NewMetricsMiddleware(collector))
