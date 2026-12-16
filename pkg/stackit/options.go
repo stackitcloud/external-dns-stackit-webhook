@@ -25,6 +25,14 @@ const (
 	// and stackit-pod-identity-webhook to provide the projected OIDC token path for WIF.
 	FederatedTokenFileEnv = "STACKIT_FEDERATED_TOKEN_FILE" //nolint:gosec // environment variable name, not a credential
 
+	// TokenBaseURLEnv is the environment variable used by the STACKIT SDK
+	// to override the token endpoint for Service Account key authentication.
+	TokenBaseURLEnv = "STACKIT_TOKEN_BASEURL" //nolint:gosec // environment variable name, not a credential
+
+	// IDPTokenEndpointEnv is the environment variable used by the STACKIT SDK
+	// and stackit-pod-identity-webhook to override the OAuth2 token endpoint for WIF.
+	IDPTokenEndpointEnv = "STACKIT_IDP_TOKEN_ENDPOINT" //nolint:gosec // environment variable name, not a credential
+
 	// AllowedKeyPathPrefix is the required directory prefix for mounted service account key files.
 	AllowedKeyPathPrefix = "/var/run/secrets/stackit/"
 
@@ -111,7 +119,7 @@ func setConfigOptionsWithEnv(
 
 	switch authType {
 	case AuthTypeExplicitKey:
-		return appendServiceAccountKeyOptions(ctx, options, cfg)
+		return appendServiceAccountKeyOptions(ctx, options, cfg, lookupEnv)
 	case AuthTypeExplicitWIF:
 		return appendWorkloadIdentityOptions(ctx, options, cfg, lookupEnv)
 	}
@@ -145,18 +153,27 @@ func determineAuthType(cfg *WebhookAuthConfig) (AuthType, error) {
 	return AuthTypeExplicitWIF, nil
 }
 
+func resolveWithEnv(explicit, envVar string, lookupEnv func(string) string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+
+	return strings.TrimSpace(lookupEnv(envVar))
+}
+
 func appendServiceAccountKeyOptions(
 	ctx context.Context,
 	options []stackitconfig.ConfigurationOption,
 	cfg *WebhookAuthConfig,
+	lookupEnv func(string) string,
 ) ([]stackitconfig.ConfigurationOption, error) {
 	keyPath, err := validateFilePath(cfg.KeyPath, AllowedKeyPathPrefix, "auth-key-path")
 	if err != nil {
 		return nil, err
 	}
 
-	if len(cfg.TokenURL) > 0 {
-		tokenURL, tokenErr := validateSATokenURL(cfg.TokenURL)
+	if rawTokenURL := resolveWithEnv(cfg.TokenURL, TokenBaseURLEnv, lookupEnv); rawTokenURL != "" {
+		tokenURL, tokenErr := validateSATokenURL(rawTokenURL)
 		if tokenErr != nil {
 			return nil, tokenErr
 		}
@@ -178,10 +195,7 @@ func appendWorkloadIdentityOptions(
 	cfg *WebhookAuthConfig,
 	lookupEnv func(string) string,
 ) ([]stackitconfig.ConfigurationOption, error) {
-	email := strings.TrimSpace(cfg.ServiceAccountEmail)
-	if email == "" {
-		email = strings.TrimSpace(lookupEnv(ServiceAccountEmailEnv))
-	}
+	email := resolveWithEnv(cfg.ServiceAccountEmail, ServiceAccountEmailEnv, lookupEnv)
 	if email == "" {
 		return nil, fmt.Errorf(
 			"auth-service-account-email (or %s) is required for workload identity federation",
@@ -195,11 +209,7 @@ func appendWorkloadIdentityOptions(
 		stackitconfig.WithServiceAccountEmail(email),
 	)
 
-	tokenPath := strings.TrimSpace(cfg.WIFTokenPath)
-	if tokenPath == "" {
-		tokenPath = strings.TrimSpace(lookupEnv(FederatedTokenFileEnv))
-	}
-	if len(tokenPath) > 0 {
+	if tokenPath := resolveWithEnv(cfg.WIFTokenPath, FederatedTokenFileEnv, lookupEnv); tokenPath != "" {
 		validatedTokenPath, err := validateFilePath(tokenPath, AllowedWIFTokenPathPrefix, "auth-wif-token-path")
 		if err != nil {
 			return nil, err
@@ -207,8 +217,8 @@ func appendWorkloadIdentityOptions(
 		options = append(options, stackitconfig.WithWorkloadIdentityFederationPath(validatedTokenPath))
 	}
 
-	if len(cfg.TokenURL) > 0 {
-		tokenURL, err := validateWIFTokenURL(cfg.TokenURL)
+	if rawTokenURL := resolveWithEnv(cfg.TokenURL, IDPTokenEndpointEnv, lookupEnv); rawTokenURL != "" {
+		tokenURL, err := validateWIFTokenURL(rawTokenURL)
 		if err != nil {
 			return nil, err
 		}

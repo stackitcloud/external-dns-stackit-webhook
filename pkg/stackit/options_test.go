@@ -14,7 +14,7 @@ const (
 	testBaseURL      = "https://dns.api.stackit.cloud"
 	testKeyPath      = "/var/run/secrets/stackit/sa.json"
 	testWIFTokenPath = "/var/run/secrets/stackit.cloud/serviceaccount/token"
-	testSAEmail      = "[EMAIL_REDACTED]"
+	testSAEmail      = "external-dns@sa.stackit.cloud"
 )
 
 func noEnv(string) string {
@@ -75,19 +75,20 @@ func TestBaseURLValidationInvalid(t *testing.T) {
 	t.Parallel()
 
 	invalidURLs := []struct {
-		name string
-		url  string
+		name    string
+		url     string
+		wantErr string
 	}{
-		{"empty", ""},
-		{"http scheme", "http://dns.api.stackit.cloud"},
-		{"untrusted host", "https://example.com"},
-		{"suffix attack", "https://dns.api.stackit.cloud.evil.com"},
-		{"prefix attack", "https://evil.dns.api.stackit.cloud"},
-		{"embedded credentials", "https://user:[EMAIL_REDACTED]"},
-		{"custom port", "https://dns.api.stackit.cloud:8443"},
-		{"unexpected path", "https://dns.api.stackit.cloud/v1"},
-		{"query string", "https://dns.api.stackit.cloud?foo=bar"},
-		{"fragment", "https://dns.api.stackit.cloud#frag"},
+		{"empty", "", "base-url is required"},
+		{"http scheme", "http://dns.api.stackit.cloud", "absolute https URL"},
+		{"untrusted host", "https://example.com", "official STACKIT DNS API endpoint"},
+		{"suffix attack", "https://dns.api.stackit.cloud.evil.com", "official STACKIT DNS API endpoint"},
+		{"prefix attack", "https://evil.dns.api.stackit.cloud", "official STACKIT DNS API endpoint"},
+		{"embedded credentials", "https://user:pass@dns.api.stackit.cloud", "embedded credentials"},
+		{"custom port", "https://dns.api.stackit.cloud:8443", "custom ports"},
+		{"unexpected path", "https://dns.api.stackit.cloud/v1", "unexpected path"},
+		{"query string", "https://dns.api.stackit.cloud?foo=bar", "query parameters"},
+		{"fragment", "https://dns.api.stackit.cloud#frag", "fragments"},
 	}
 
 	for _, tt := range invalidURLs {
@@ -98,7 +99,7 @@ func TestBaseURLValidationInvalid(t *testing.T) {
 				BaseURL: tt.url,
 				KeyPath: testKeyPath,
 			}, noEnv)
-			assert.ErrorContains(t, err, "base-url")
+			assert.ErrorContains(t, err, tt.wantErr)
 			assert.Nil(t, options)
 		})
 	}
@@ -398,6 +399,96 @@ func TestWorkloadIdentityTokenPathFromEnv(t *testing.T) {
 			WIFEnabled: true,
 		}, env)
 		assert.ErrorContains(t, err, "auth-wif-token-path")
+		assert.Nil(t, options)
+	})
+}
+
+func TestSATokenURLValidationFromEnv(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts valid STACKIT_TOKEN_BASEURL for SA key", func(t *testing.T) {
+		t.Parallel()
+
+		env := func(key string) string {
+			if key == TokenBaseURLEnv {
+				return "https://service-account.api.qa.stackit.cloud/token"
+			}
+
+			return ""
+		}
+
+		options, err := setConfigOptionsWithEnv(context.Background(), &WebhookAuthConfig{
+			BaseURL: testBaseURL,
+			KeyPath: testKeyPath,
+		}, env)
+		assert.NoError(t, err)
+		assert.Len(t, options, 5)
+	})
+
+	t.Run("rejects untrusted STACKIT_TOKEN_BASEURL for SA key", func(t *testing.T) {
+		t.Parallel()
+
+		env := func(key string) string {
+			if key == TokenBaseURLEnv {
+				return "https://evil.example.com/token"
+			}
+
+			return ""
+		}
+
+		options, err := setConfigOptionsWithEnv(context.Background(), &WebhookAuthConfig{
+			BaseURL: testBaseURL,
+			KeyPath: testKeyPath,
+		}, env)
+		assert.ErrorContains(t, err, "token-url")
+		assert.Nil(t, options)
+	})
+}
+
+func TestWIFTokenURLValidationFromEnv(t *testing.T) {
+	t.Parallel()
+
+	t.Run("accepts valid STACKIT_IDP_TOKEN_ENDPOINT for WIF", func(t *testing.T) {
+		t.Parallel()
+
+		env := func(key string) string {
+			switch key {
+			case ServiceAccountEmailEnv:
+				return testSAEmail
+			case IDPTokenEndpointEnv:
+				return "https://accounts.qa.stackit.cloud/oauth/v2/token"
+			default:
+				return ""
+			}
+		}
+
+		options, err := setConfigOptionsWithEnv(context.Background(), &WebhookAuthConfig{
+			BaseURL:    testBaseURL,
+			WIFEnabled: true,
+		}, env)
+		assert.NoError(t, err)
+		assert.Len(t, options, 6)
+	})
+
+	t.Run("rejects untrusted STACKIT_IDP_TOKEN_ENDPOINT for WIF", func(t *testing.T) {
+		t.Parallel()
+
+		env := func(key string) string {
+			switch key {
+			case ServiceAccountEmailEnv:
+				return testSAEmail
+			case IDPTokenEndpointEnv:
+				return "https://evil.example.com/oauth/v2/token"
+			default:
+				return ""
+			}
+		}
+
+		options, err := setConfigOptionsWithEnv(context.Background(), &WebhookAuthConfig{
+			BaseURL:    testBaseURL,
+			WIFEnabled: true,
+		}, env)
+		assert.ErrorContains(t, err, "token-url")
 		assert.Nil(t, options)
 	})
 }

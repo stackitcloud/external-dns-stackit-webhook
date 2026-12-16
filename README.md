@@ -133,6 +133,7 @@ spec:
         app.kubernetes.io/instance: external-dns
     spec:
       serviceAccountName: external-dns
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -321,7 +322,7 @@ sources:
 
 serviceAccount:
   annotations:
-    workload-identity.stackit.cloud/service-account-email: "<[EMAIL_REDACTED]>"
+    workload-identity.stackit.cloud/service-account-email: "<your-sa@sa.stackit.cloud>"
 
 provider:
   name: webhook
@@ -452,7 +453,7 @@ You **must** explicitly choose either Workload Identity Federation or a Service 
 | `--api-host` | `API_HOST` | `127.0.0.1` | Bind address for the ExternalDNS webhook API server (`/`, `/records`, `/adjustendpoints`). Kept on pod loopback by default so other pods cannot mutate DNS records. |
 | `--api-port` | `API_PORT` | `8888` | TCP port the webhook API server listens on (`1`–`65535`). |
 | `--metrics-host` | `METRICS_HOST` | `0.0.0.0` | Bind address for the exposed health (`/healthz`) and Prometheus metrics (`/metrics`) server. |
-| `--metrics-port` | `METRICS_PORT` | `8080` | TCP port the health and metrics server listens on (`1`–`65535`). Must differ from `--api-port`. Matches the ExternalDNS webhook specification and upstream `external-dns` Helm chart defaults. |
+| `--metrics-port` | `METRICS_PORT` | `8080` | TCP port the health and metrics server listens on (`1`–`65535`). Must differ from `--api-port`. Matches the ExternalDNS webhook specification and upstream `external-dns` Helm chart defaults. Set `enableServiceLinks: false` on your Pod spec if a Kubernetes `Service` named `metrics` exists in the same namespace (to avoid Kubernetes injecting `METRICS_PORT=tcp://...`). |
 | `--worker` | `WORKER` | `10` | Number of concurrent API workers (`1`–`100`). Avoid excessive values to prevent `429 Too Many Requests` responses. |
 | `--domain-filter` | `DOMAIN_FILTER` | `[]` | Restricts managed DNS zones to matching domain names (repeatable flag, or comma-separated via `DOMAIN_FILTER`). |
 | `--dry-run` | `DRY_RUN` | `false` | Logs planned DNS mutations without calling write endpoints. |
@@ -563,14 +564,18 @@ Update your `webhook` container port and liveness/readiness probes from `8888` t
 - Error responses returned to ExternalDNS now use stable, sanitized messages while full upstream error details are emitted only in structured server-side JSON logs.
 - JSON webhook responses now consistently emit `Content-Type: application/external.dns.webhook+json;version=1`.
 
-### 7. DNS target trailing-dot normalization and strict zone matching
+### 7. DNS target trailing-dot normalization and strict label-boundary zone/filter matching
 
 - `CNAME`, `MX`, `SRV`, and `NS` record targets are automatically normalized with a trailing dot (`.`).
-- Zone matching now enforces DNS label boundaries (case-insensitive exact match or `.<zone>` suffix) instead of substring matching.
+- Zone matching and `--domain-filter` now enforce DNS label boundaries (case-insensitive exact match or `.<zone>` suffix) instead of substring matching. Partial substring filters such as `--domain-filter=example` no longer match `my-example.com` — specify full zone/domain names such as `example.com`.
 
-### 8. Updated Kubernetes RBAC and security context
+### 8. Per-architecture Docker tags removed (`<tag>-amd64`, `<tag>-arm64`)
 
-Remove the deprecated `extensions` API group from your `ClusterRole` (keep `networking.k8s.io`) and enable `allowPrivilegeEscalation: false` and `seccompProfile: { type: RuntimeDefault }` as shown in [Kubernetes Deployment](#kubernetes-deployment).
+Container images are now published as a unified multi-platform OCI Image Index (`linux/amd64` and `linux/arm64`) directly under `:v1.0.0` and `:latest`. Separate `<tag>-amd64` and `<tag>-arm64` image tags are no longer published — update any image references pinning `-amd64` or `-arm64` to use `:v1.0.0` directly.
+
+### 9. Updated Kubernetes RBAC and security context
+
+Remove the deprecated `extensions` API group from your `ClusterRole` (keep `networking.k8s.io`), add `discovery.k8s.io/endpointslices` when using ExternalDNS `v0.19+` / `v0.24.0`, and set `enableServiceLinks: false`, `allowPrivilegeEscalation: false`, and `seccompProfile: { type: RuntimeDefault }` as shown in [Kubernetes Deployment](#kubernetes-deployment).
 
 ## FAQ
 

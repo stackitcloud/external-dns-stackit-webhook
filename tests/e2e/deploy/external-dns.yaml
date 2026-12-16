@@ -48,6 +48,7 @@ spec:
         app: external-dns
     spec:
       serviceAccountName: external-dns
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -80,7 +81,6 @@ spec:
             - --source=service
             - --policy=sync
             - --provider=webhook
-            - --domain-filter=${ZONE_NAME}
             - --txt-prefix=txt-
           resources:
             requests:

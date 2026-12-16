@@ -2,7 +2,7 @@ name: E2E Integration Tests
 
 on:
   pull_request:
-    branches: ["main", "release/**"]
+    branches: ["main"]
   schedule:
     - cron: '0 2 * * *' # Runs daily at 2:00 AM UTC
   workflow_dispatch:

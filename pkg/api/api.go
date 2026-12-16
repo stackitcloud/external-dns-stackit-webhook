@@ -37,9 +37,10 @@ type Api interface {
 }
 
 type api struct {
-	logger     *zap.Logger
-	webhookApp *fiber.App
-	exposedApp *fiber.App
+	logger       *zap.Logger
+	webhookApp   *fiber.App
+	exposedApp   *fiber.App
+	cancelReqCtx context.CancelFunc
 }
 
 func (a api) Test(req *http.Request, msTimeout ...int) (resp *http.Response, err error) {
@@ -83,6 +84,10 @@ func (a api) Listen(webhookAddr, exposedAddr string) error {
 }
 
 func (a api) shutdown() error {
+	if a.cancelReqCtx != nil {
+		a.cancelReqCtx()
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
 	defer cancel()
 
@@ -112,7 +117,14 @@ func New(logger *zap.Logger, middlewareCollector metrics.HttpApiMetrics, dnsProv
 		logger = zap.NewNop()
 	}
 
+	reqCtx, cancelReqCtx := context.WithCancel(context.Background())
+
 	webhookApp := newFiberApp()
+	webhookApp.Use(func(c *fiber.Ctx) error {
+		c.SetUserContext(reqCtx)
+
+		return c.Next()
+	})
 	webhookApp.Use(NewMetricsMiddleware(middlewareCollector))
 	webhookApp.Use(newRequestLoggerMiddleware(logger))
 	webhookApp.Use(fiberrecover.New())
@@ -135,9 +147,10 @@ func New(logger *zap.Logger, middlewareCollector metrics.HttpApiMetrics, dnsProv
 	exposedApp.Get("/healthz", Health)
 
 	return &api{
-		logger:     logger,
-		webhookApp: webhookApp,
-		exposedApp: exposedApp,
+		logger:       logger,
+		webhookApp:   webhookApp,
+		exposedApp:   exposedApp,
+		cancelReqCtx: cancelReqCtx,
 	}
 }
 

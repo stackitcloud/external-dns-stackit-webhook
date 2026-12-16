@@ -4,11 +4,11 @@ name: CI
 
 on:
   pull_request:
-    branches: ["main", "release/**"]
+    branches: ["main"]
     paths-ignore: ["docs/**"]
 
   push:
-    branches: ["main", "release/**"]
+    branches: ["main"]
     paths-ignore: ["docs/**"]
 
   # Allows you to run this workflow manually from the Actions tab
