@@ -128,7 +128,7 @@ func (d *StackitDNSProvider) processZoneRRSets(
 func (d *StackitDNSProvider) collectEndPoints(
 	rrSets []stackitdnsclient.RecordSet,
 ) []*endpoint.Endpoint {
-	var endpoints []*endpoint.Endpoint
+	endpoints := make([]*endpoint.Endpoint, 0, len(rrSets))
 
 	for i := range rrSets {
 		r := &rrSets[i]
@@ -138,7 +138,7 @@ func (d *StackitDNSProvider) collectEndPoints(
 			continue
 		}
 
-		endpoints = append(endpoints, endpointsFromRecords(name, recordType, ttl, records)...)
+		endpoints = append(endpoints, endpointFromRecords(name, recordType, ttl, records))
 	}
 
 	return endpoints
@@ -152,19 +152,16 @@ func recordSetCoreFields(r *stackitdnsclient.RecordSet) (name string, recordType
 	return r.Name, string(r.Type), endpoint.TTL(r.Ttl), r.Records, true
 }
 
-func endpointsFromRecords(name, recordType string, ttl endpoint.TTL, records []stackitdnsclient.Record) []*endpoint.Endpoint {
-	endpoints := make([]*endpoint.Endpoint, 0, len(records))
+func endpointFromRecords(name, recordType string, ttl endpoint.TTL, records []stackitdnsclient.Record) *endpoint.Endpoint {
+	targets := make([]string, 0, len(records))
 
 	for i := range records {
-		rec := &records[i]
-
-		content := rec.Content
+		content := records[i].Content
 		if recordType == endpoint.RecordTypeTXT {
 			content = unformatTXTContent(content)
 		}
-
-		endpoints = append(endpoints, endpoint.NewEndpointWithTTL(name, recordType, ttl, content))
+		targets = append(targets, content)
 	}
 
-	return endpoints
+	return endpoint.NewEndpointWithTTL(name, recordType, ttl, targets...)
 }

@@ -161,8 +161,10 @@ spec:
             - --source=service
             - --source=ingress
             - --policy=sync # set to upsert-only if you do not want ExternalDNS to delete records
-            - --txt-owner-id=my-cluster # must be unique per cluster sharing a zone
+            - --txt-owner-id=my-cluster # must be unique per cluster sharing a zone (keep 'default' or use --migrate-from-txt-owner=default when upgrading from v0.x)
             - --provider=webhook
+            - --webhook-provider-read-timeout=60s
+            - --webhook-provider-write-timeout=120s
           ports:
             - name: http
               protocol: TCP
@@ -315,10 +317,14 @@ Save as `values-wif.yaml`:
 
 ```yaml
 policy: sync # set to upsert-only to prevent record deletion
-txtOwnerId: my-cluster # must be unique per cluster sharing a zone
+txtOwnerId: my-cluster # must be unique per cluster sharing a zone (keep 'default' or set extraArgs.migrate-from-txt-owner=default when upgrading from v0.x)
 sources:
   - service
   - ingress
+
+extraArgs:
+  webhook-provider-read-timeout: 60s
+  webhook-provider-write-timeout: 120s
 
 serviceAccount:
   annotations:
@@ -375,10 +381,14 @@ Save as `values-sa-key.yaml`:
 
 ```yaml
 policy: sync # set to upsert-only to prevent record deletion
-txtOwnerId: my-cluster # must be unique per cluster sharing a zone
+txtOwnerId: my-cluster # must be unique per cluster sharing a zone (keep 'default' or set extraArgs.migrate-from-txt-owner=default when upgrading from v0.x)
 sources:
   - service
   - ingress
+
+extraArgs:
+  webhook-provider-read-timeout: 60s
+  webhook-provider-write-timeout: 120s
 
 extraVolumes:
   - name: stackit-sa-key
@@ -573,9 +583,13 @@ Update your `webhook` container port and liveness/readiness probes from `8888` t
 
 Container images are now published as a unified multi-platform OCI Image Index (`linux/amd64` and `linux/arm64`) directly under `:v1.0.0` and `:latest`. Separate `<tag>-amd64` and `<tag>-arm64` image tags are no longer published — update any image references pinning `-amd64` or `-arm64` to use `:v1.0.0` directly.
 
-### 9. Updated Kubernetes RBAC and security context
+### 9. Updated Kubernetes RBAC, namespace, `--txt-owner-id`, and webhook timeouts
 
-Remove the deprecated `extensions` API group from your `ClusterRole` (keep `networking.k8s.io`), add `discovery.k8s.io/endpointslices` when using ExternalDNS `v0.19+` / `v0.24.0`, and set `enableServiceLinks: false`, `allowPrivilegeEscalation: false`, and `seccompProfile: { type: RuntimeDefault }` as shown in [Kubernetes Deployment](#kubernetes-deployment).
+- **Preserve TXT record ownership (`--txt-owner-id`) and remove old `default` Deployment:** The `v0.x` README deployed ExternalDNS in the `default` namespace without `--txt-owner-id` (which defaulted to `default`), whereas the `v1.0.0` examples deploy in the `external-dns` namespace with `--txt-owner-id=my-cluster`. Copying the new manifest directly without migrating ownership will orphan existing DNS records and leave two ExternalDNS deployments running concurrently. When upgrading from a `v0.x` README deployment:
+  1. Either keep `--txt-owner-id=default`, **or** pass `--migrate-from-txt-owner=default` alongside your new `--txt-owner-id=<new-id>` so ExternalDNS adopts existing TXT ownership records before removing `--migrate-from-txt-owner`.
+  2. Delete the old `external-dns` Deployment in the `default` namespace (`kubectl -n default delete deployment external-dns`) if you move to the `external-dns` namespace.
+- **Increase ExternalDNS webhook timeouts for large syncs:** ExternalDNS defaults to `--webhook-provider-read-timeout=5s` and `--webhook-provider-write-timeout=10s`, which can cause ExternalDNS to exit and crash-loop during large initial syncs or migrations (~750+ records) while the webhook continues applying changes in the background. Set `--webhook-provider-read-timeout=60s` and `--webhook-provider-write-timeout=120s` on the `external-dns` container as shown in [Kubernetes Deployment](#kubernetes-deployment).
+- **Updated Kubernetes RBAC and security context:** Remove the deprecated `extensions` API group from your `ClusterRole` (keep `networking.k8s.io`), add `discovery.k8s.io/endpointslices` when using ExternalDNS `v0.19+` / `v0.24.0`, and set `enableServiceLinks: false`, `allowPrivilegeEscalation: false`, and `seccompProfile: { type: RuntimeDefault }` as shown in [Kubernetes Deployment](#kubernetes-deployment).
 
 ## FAQ
 

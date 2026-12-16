@@ -81,6 +81,8 @@ spec:
             - --source=service
             - --policy=sync
             - --provider=webhook
+            - --webhook-provider-read-timeout=60s
+            - --webhook-provider-write-timeout=120s
             - --txt-prefix=txt-
           resources:
             requests:

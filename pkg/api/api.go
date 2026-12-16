@@ -21,7 +21,7 @@ import (
 
 const (
 	serverReadTimeout     = 30 * time.Second
-	serverWriteTimeout    = 60 * time.Second
+	serverWriteTimeout    = 180 * time.Second
 	serverIdleTimeout     = 120 * time.Second
 	serverShutdownTimeout = 30 * time.Second
 	maxRequestBodyBytes   = 12 * 1024 * 1024
